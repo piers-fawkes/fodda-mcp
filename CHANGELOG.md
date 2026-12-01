@@ -5,6 +5,17 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-01
+
+### Added
+- **GitHub Actions Engineering Brief Reader (Phase 1 — Read-Only) (`.github/workflows/eng-brief-reader.yml`):**
+  - Added strictly read-only (`permissions: contents: read`, `timeout-minutes: 10`) `repository_dispatch` (`types: [eng-brief-read]`) workflow mirroring the canonical `piers-fawkes/Fodda` workflow.
+  - Runs `@google/gemini-cli` (`gemini-2.5-pro`) on Node 22 with `GEMINI_API_KEY` and `GEMINI_CLI_TRUST_WORKSPACE: 'true'` (required for headless GitHub Actions runners); keeps `SLACK_BOT_TOKEN` strictly out of the Gemini CLI step environment.
+  - Posts grounded, file/line-cited answers (or a failure notice on `if: failure()`) back to the originating `#fodda-dev` Slack thread with a link to the GitHub Actions run.
+  - Configured repository Actions secrets `GEMINI_API_KEY` and `SLACK_BOT_TOKEN` on `piers-fawkes/fodda-mcp`.
+
+**Verification:** YAML validated cleanly; live `repository_dispatch` (`eng-brief-read`) test run against `#fodda-dev` (`C0CGNNRHBRQ`, thread `1796101405.547739`) succeeded and posted a file/line-cited answer in-thread: https://github.com/piers-fawkes/fodda-mcp/actions/runs/46580319138.
+
 ## [1.46.162] - 2026-11-27
 
 ### Security bake — MCP session & telemetry hardening
