@@ -8,13 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] - 2026-12-01
 
 ### Added
+- **GitHub Actions Engineering Brief Planner & PR Builder (Phase 2 — Option A) (`.github/workflows/eng-brief-planner.yml`, `.github/workflows/eng-brief-builder.yml`):**
+  - Added read-only planner workflow (`repository_dispatch: types: [eng-brief-plan]`, `permissions: contents: read`, `GEMINI_CLI_TRUST_WORKSPACE: 'true'`) mirroring `piers-fawkes/Fodda` that inspects the codebase and posts an implementation plan with Slack Block Kit **Approve & Open PR / Cancel** buttons in `#fodda-dev`.
+  - Added human-approved PR-only builder workflow (`repository_dispatch: types: [eng-brief-build]`, `permissions: contents: write, pull-requests: write`) requiring `client_payload.approved_by`, checking out with `persist-credentials: false`, reverting any `.github/workflows/` modifications, pushing only `brief/<slug>`, opening a PR against `main`, and posting the PR link + verification summary back to `#fodda-dev`.
 - **GitHub Actions Engineering Brief Reader (Phase 1 — Read-Only) (`.github/workflows/eng-brief-reader.yml`):**
   - Added strictly read-only (`permissions: contents: read`, `timeout-minutes: 10`) `repository_dispatch` (`types: [eng-brief-read]`) workflow mirroring the canonical `piers-fawkes/Fodda` workflow.
   - Runs `@google/gemini-cli` (`gemini-2.5-pro`) on Node 22 with `GEMINI_API_KEY` and `GEMINI_CLI_TRUST_WORKSPACE: 'true'` (required for headless GitHub Actions runners); keeps `SLACK_BOT_TOKEN` strictly out of the Gemini CLI step environment.
   - Posts grounded, file/line-cited answers (or a failure notice on `if: failure()`) back to the originating `#fodda-dev` Slack thread with a link to the GitHub Actions run.
   - Configured repository Actions secrets `GEMINI_API_KEY` and `SLACK_BOT_TOKEN` on `piers-fawkes/fodda-mcp`.
 
-**Verification:** YAML validated cleanly; live `repository_dispatch` (`eng-brief-read`) test run against `#fodda-dev` (`C0CGNNRHBRQ`, thread `1796101405.547739`) succeeded and posted a file/line-cited answer in-thread: https://github.com/piers-fawkes/fodda-mcp/actions/runs/46580319138.
+**Verification:**
+- Phase 1: YAML validated cleanly; live `repository_dispatch` (`eng-brief-read`) test run against `#fodda-dev` (`C0CGNNRHBRQ`, thread `1796101405.547739`) succeeded and posted a file/line-cited answer in-thread: https://github.com/piers-fawkes/fodda-mcp/actions/runs/46580319138.
+- Phase 2: Both workflows validated cleanly and confirmed `state=active` in GitHub Actions (`eng-brief-planner.yml` id `436958862`, `eng-brief-builder.yml` id `436958861`); live `eng-brief-plan` dispatch succeeded and posted the implementation plan with **Approve & Open PR / Cancel** buttons to `#fodda-dev` (`C0CGNNRHBRQ`, thread `1796101405.547739`): https://github.com/piers-fawkes/fodda-mcp/actions/runs/46647202681.
 
 ## [1.46.162] - 2026-11-27
 
