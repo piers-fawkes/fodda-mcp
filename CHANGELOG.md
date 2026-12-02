@@ -5,6 +5,19 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-02
+
+### Changed
+- **GitHub Actions Engineering Brief Builder (Phase 3 — QA Critic & Slack `Merge PR` / `Close PR` Buttons) (`.github/workflows/eng-brief-builder.yml`):**
+  - Synced `.github/workflows/eng-brief-builder.yml` from `piers-fawkes/Fodda` (`a5600f8`, blob SHA `e40f5723b2df9ace76cba663c0318cc067e33111`).
+  - Added non-blocking `Run automated QA critic on diff` step (`gemini-2.5-flash`, structured JSON `PASS` / `WARN` / `FAIL` verdict + up to 3 bullets auditing scope discipline, correctness/intent, and Fodda House Rules).
+  - Upgraded the Slack thread notification to a Block Kit card displaying `🟢 QA PASS` / `🟡 QA WARN` / `🔴 QA FAIL`, agent summary, and interactive **Merge PR** (`eng_brief_merge_pr`) and **Close PR** (`eng_brief_close_pr`) buttons.
+  - Preserved all Phase 2 security invariants: `persist-credentials: false`, `approved_by` gate, `.github/workflows/` tamper guard, and strict isolation of `SLACK_BOT_TOKEN` from both the Gemini CLI and QA critic steps.
+
+**Verification:**
+- `ruby -ryaml` YAML parse + invariant check passed (11 steps, `persist-credentials: false`, `SLACK_BOT_TOKEN` isolated).
+- Pushed to `main` (`6b8f145`) and confirmed via GitHub API that `.github/workflows/eng-brief-builder.yml` remains `state=active` (workflow id `436958861`, blob SHA `e40f5723b2df9ace76cba663c0318cc067e33111`, repo `can_approve_pull_request_reviews=true`).
+
 ## [Unreleased] - 2026-12-01
 
 ### Added
