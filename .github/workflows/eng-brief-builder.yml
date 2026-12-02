@@ -201,7 +201,63 @@ jobs:
             })();
           '
 
-      - name: Post PR link to Slack thread
+      - name: Run automated QA critic on diff
+        if: success() && env.NO_CHANGES != 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          git diff origin/main..HEAD > /tmp/pr_diff.txt
+          node -e '
+            const fs = require("fs");
+            const payload = JSON.parse(fs.readFileSync("/tmp/brief_payload.json", "utf8"));
+            const diff = fs.readFileSync("/tmp/pr_diff.txt", "utf8").slice(0, 45000);
+            const prompt = [
+              `You are a strict QA code reviewer auditing a PR in ${process.env.REPO_NAME} before a human decides whether to merge it.`,
+              "Check the git diff against the approved plan and Fodda House Rules:",
+              "1. Scope discipline: Did the PR touch any unrelated files outside the approved plan or add stray root-level test files?",
+              "2. Correctness & intent: Does the diff actually solve what was asked (e.g., audio voice ID vs text copy, right URLs/paths)?",
+              "3. Fodda House Rules: No invented/rounded prices, no SPT/token jargon in user-facing strings, no stripping EAP xx-yy-* voice IDs, no deploy.sh/workflow tampering.",
+              "Return STRICT JSON ONLY:",
+              "{\"verdict\":\"PASS|WARN|FAIL\",\"bullets\":[\"short bullet 1\",\"short bullet 2\",\"short bullet 3\"]}",
+              "",
+              "<APPROVED_PLAN>",
+              (payload.approved_plan || "(none)").slice(0, 6000),
+              "</APPROVED_PLAN>",
+              "",
+              "<GIT_DIFF>",
+              diff,
+              "</GIT_DIFF>",
+            ].join("\n");
+
+            (async () => {
+              try {
+                const resp = await fetch(
+                  `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      contents: [{ role: "user", parts: [{ text: prompt }] }],
+                      generationConfig: { responseMimeType: "application/json", temperature: 0.1 },
+                    }),
+                  }
+                );
+                const data = await resp.json();
+                const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+                const parsed = JSON.parse(raw);
+                const verdict = ["PASS", "WARN", "FAIL"].includes(parsed.verdict) ? parsed.verdict : "WARN";
+                const bullets = Array.isArray(parsed.bullets) ? parsed.bullets.slice(0, 3) : ["QA review completed; inspect PR diff before merging."];
+                fs.writeFileSync("/tmp/qa_review.json", JSON.stringify({ verdict, bullets }, null, 2));
+                console.log("QA Critic verdict:", verdict, bullets);
+              } catch (err) {
+                console.warn("QA Critic failed (non-blocking):", err?.message || err);
+                fs.writeFileSync("/tmp/qa_review.json", JSON.stringify({ verdict: "WARN", bullets: ["Automated QA critic could not run; please inspect PR diff manually."] }));
+              }
+            })();
+          '
+
+      - name: Post PR link, QA verdict, and Merge / Close buttons to Slack thread
         if: success()
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -213,14 +269,80 @@ jobs:
             const payload = JSON.parse(fs.readFileSync("/tmp/brief_payload.json", "utf8"));
             if (!payload.slack_channel || !payload.slack_thread_ts) process.exit(0);
 
-            const summary = (fs.readFileSync("/tmp/build_summary.txt", "utf8") || "").trim().slice(0, 2200);
-            let text;
+            const summary = (fs.readFileSync("/tmp/build_summary.txt", "utf8") || "").trim().slice(0, 1400);
+            let bodyPayload;
+
             if (process.env.NO_CHANGES === "true") {
-              text = `ℹ️ *${process.env.REPO_NAME}* build finished with *no file changes* (<${process.env.RUN_URL}|build log>).\n\n${summary}`;
+              bodyPayload = {
+                channel: payload.slack_channel,
+                thread_ts: payload.slack_thread_ts,
+                text: `ℹ️ *${process.env.REPO_NAME}* build finished with *no file changes* (<${process.env.RUN_URL}|build log>).\n\n${summary}`,
+                unfurl_links: false,
+              };
             } else {
               const prUrl = fs.readFileSync("/tmp/pr_url.txt", "utf8").trim();
-              const prNum = fs.readFileSync("/tmp/pr_number.txt", "utf8").trim();
-              text = `✅ *${process.env.REPO_NAME}* — Opened *<${prUrl}|PR #${prNum}>* on \`${payload.branchName}\` (<${process.env.RUN_URL}|build log>)\n\n${summary}\n\n_Ready for your review & merge (not deployed)._`;
+              const prNum = Number(fs.readFileSync("/tmp/pr_number.txt", "utf8").trim());
+              let qa = { verdict: "WARN", bullets: ["Inspect PR diff before merging."] };
+              try { qa = JSON.parse(fs.readFileSync("/tmp/qa_review.json", "utf8")); } catch {}
+
+              const badge = qa.verdict === "PASS" ? "🟢 QA PASS" : qa.verdict === "FAIL" ? "🔴 QA FAIL" : "🟡 QA WARN";
+              const qaLines = (qa.bullets || []).map(b => `• ${b}`).join("\n");
+              const actionValue = JSON.stringify({
+                brief_id: payload.brief_id || `${payload.slack_channel}_${payload.slack_thread_ts}`,
+                repo: process.env.REPO_NAME,
+                pr_number: prNum,
+                pr_url: prUrl,
+                branch: payload.branchName,
+              });
+
+              const headerText = `✅ *${process.env.REPO_NAME}* — Opened *<${prUrl}|PR #${prNum}>* on \`${payload.branchName}\` (<${process.env.RUN_URL}|build log>)`;
+              const qaBlockText = `*${badge}*\n${qaLines}`;
+              const fallbackText = `${headerText}\n\n${qaBlockText}\n\n${summary}`;
+
+              bodyPayload = {
+                channel: payload.slack_channel,
+                thread_ts: payload.slack_thread_ts,
+                text: fallbackText,
+                unfurl_links: false,
+                blocks: [
+                  {
+                    type: "section",
+                    text: { type: "mrkdwn", text: `${headerText}\n\n${qaBlockText}` },
+                  },
+                  {
+                    type: "section",
+                    text: { type: "mrkdwn", text: `*Agent Summary*\n${summary || "_See PR diff._"}` },
+                  },
+                  {
+                    type: "context",
+                    elements: [
+                      {
+                        type: "mrkdwn",
+                        text: "Merging squash-merges into `main` and deletes the feature branch. Production deploy stays manual unless repo auto-deploys.",
+                      },
+                    ],
+                  },
+                  {
+                    type: "actions",
+                    elements: [
+                      {
+                        type: "button",
+                        style: "primary",
+                        text: { type: "plain_text", text: "Merge PR", emoji: true },
+                        action_id: "eng_brief_merge_pr",
+                        value: actionValue,
+                      },
+                      {
+                        type: "button",
+                        style: "danger",
+                        text: { type: "plain_text", text: "Close PR", emoji: true },
+                        action_id: "eng_brief_close_pr",
+                        value: actionValue,
+                      },
+                    ],
+                  },
+                ],
+              };
             }
 
             (async () => {
@@ -230,12 +352,7 @@ jobs:
                   "Content-Type": "application/json",
                   "Authorization": `Bearer ${process.env.SLACK_BOT_TOKEN}`,
                 },
-                body: JSON.stringify({
-                  channel: payload.slack_channel,
-                  thread_ts: payload.slack_thread_ts,
-                  text,
-                  unfurl_links: false,
-                }),
+                body: JSON.stringify(bodyPayload),
               });
               const data = await resp.json();
               if (!data.ok) {
