@@ -220,6 +220,8 @@ export function formatLiteData(data: any, targetGraphId?: string): any {
     if (!data) return data;
     const liteData = { ...data };
     delete liteData.results;       // exact copy of rows
+    delete liteData.signals;       // already merged & enriched in rows (prevents 2x-3x payload bloat)
+    delete liteData.reports;       // already merged & enriched in rows (prevents 2x-3x payload bloat)
     delete liteData.weak_signals;  // subset of rows
     delete liteData.theme;         // CSS color tokens are for HTML widgets, not LLM reasoning
     delete liteData.queryTimeline;
@@ -2850,12 +2852,14 @@ export async function createServer(
                 // Combine signals + reports into unified rows for widget/coverage compatibility
                 const combinedRows: any[] = [];
                 const seenRowKeys = new Set<string>();
-                for (const item of [...apiSignals, ...apiReports]) {
-                    if (!item || typeof item !== "object") continue;
-                    const key = String(item.node_id || item.trendId || item.id || item.title || item.trendName || Math.random());
-                    if (seenRowKeys.has(key)) continue;
-                    seenRowKeys.add(key);
-                    combinedRows.push(item);
+                for (const [layerName, list] of [['signal', apiSignals], ['report', apiReports]] as const) {
+                    for (const item of list) {
+                        if (!item || typeof item !== "object") continue;
+                        const key = String(item.node_id || item.trendId || item.id || item.title || item.trendName || Math.random());
+                        if (seenRowKeys.has(key)) continue;
+                        seenRowKeys.add(key);
+                        combinedRows.push({ ...item, layer: item.layer || layerName });
+                    }
                 }
 
                 const apiGraphsSearched: string[] = Array.isArray(apiData?.graphs_searched)
