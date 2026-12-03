@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] - 2026-12-03
 
 ### Changed
+- **Evidence Citation Formatter (`src/enrichment.ts`):**
+  - Updated `enrichEvidence` to read `source_url || sourceUrl || url || link` so `formatted_citation` and `short_citation` render markdown links instead of `"(no link available)"` when `POST /v1/search` returns snake_case `source_url`.
 - **Stepped Unified Search (`search_graph` → `POST /v1/search`), 4-Layer `brand_tracker` Metering & Single-Layer Overrides (`src/toolHandlers.ts`, `tools-manifest.json`, `src/test_stepped_search_and_layer_billing.ts`, `src/test_per_call_billing.ts`, `src/test_search_graph_timeout_mitigation.ts`):**
   - Migrated `search_graph` from client-side 15-graph keyword fan-out + ad-hoc Google Trends/Census fetches onto Stepped `POST /v1/search`, adding optional `expand: ['supplemental' | 'earnings']` and `include_core` parameters (Cost Silence enforced).
   - Wired zero-cost `shelf` previews (`supplemental_available`, `earnings_available`) into `next_moves.moves`, preserved `c3c5dfd` empty-coverage hygiene (suppressing `turn_2_expert_candidates`, noisy `honest_thin` random-graph guesses, and competing `suggested_action` when `zero_result_recovery` is active), emitted structured `agent_action` recovery directives on empty coverage, gated `research_gaps.thin_coverage` on `totalLayerHits < 3`, normalized snake_case `graph_id` for prompt attribution, deduplicated repeated `voices` per row, and passed exact `billing.calls_billed` via `billableUnitsOverride` (`1` on Turn 1, `0` if empty, `+1` per non-empty `expand` layer).

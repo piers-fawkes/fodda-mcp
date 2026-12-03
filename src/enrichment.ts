@@ -364,7 +364,7 @@ export function enrichEvidence(items: any[], opts: { sortByRecency?: boolean; no
         const mappedRole = EVIDENCE_ROLES[ct];
         if (mappedRole) cleanItem.role = mappedRole;
 
-        const url = cleanItem.sourceUrl?.trim();
+        const url = (cleanItem.source_url || cleanItem.sourceUrl || cleanItem.url || cleanItem.link || '').trim() || undefined;
         const rawPubName = cleanItem.publication?.trim() || cleanItem.sourceName?.trim() || (url ? extractCleanDomain(url) : 'Source');
         // Clean RSS feed labels (e.g. "Fast Casual | Latest Media" -> "Fast Casual", "NYT > Top Stories" -> "NYT")
         let cleanPub = rawPubName.split('|')[0].trim().split('>')[0].trim().split(' - ')[0].trim().split(':')[0].trim();
