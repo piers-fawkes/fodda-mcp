@@ -2911,6 +2911,15 @@ export async function createServer(
                     const enrichNow = Date.now(); // compute once for all rows
                     data.rows = data.rows.map((row: any) => {
                         const trimmed = { ...row };
+                        if (trimmed.evidence && !Array.isArray(trimmed.evidence) && typeof trimmed.evidence === 'object') {
+                            const evObj = trimmed.evidence as Record<string, any>;
+                            trimmed.evidence = [
+                                ...(Array.isArray(evObj.case_studies) ? evObj.case_studies : []),
+                                ...(Array.isArray(evObj.statistics) ? evObj.statistics : []),
+                                ...(Array.isArray(evObj.quotes) ? evObj.quotes : []),
+                                ...(Array.isArray(evObj.analysis) ? evObj.analysis : []),
+                            ];
+                        }
                         trimmed._use_this_graphId = row.graphId || row.graph_id || targetGraphId;
                         if (!trimmed.graphId && trimmed._use_this_graphId) trimmed.graphId = trimmed._use_this_graphId;
                         if (Array.isArray(trimmed.voices) && trimmed.voices.length > 1) {
