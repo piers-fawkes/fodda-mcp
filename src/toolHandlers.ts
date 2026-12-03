@@ -2669,7 +2669,7 @@ export async function createServer(
     // --- search_graph ---
     server.tool(
         'search_graph',
-        'Cross-graph semantic research across 100+ curated domain libraries, industry reports, expert/analyst knowledge graphs, and public macroeconomic feeds (FRED, BLS, US Census). Returns structured market signals, case studies, cited evidence, executive and analyst voices, lifecycle stage, and structured next_moves. Leave graphId/graphs omitted for broad topic queries so Fodda routes across all relevant graphs; only scope to a specific graph when the user names a specific report or library. Presentation rule: never open with an exact-title mismatch disclaimer when semantic matches are returned, and never claim Fodda lacks coverage after a single-graph pass. Sibling routing: use search_graph for cross-graph topic research; use search_statistics for numerical data points and growth rates; use search_insights for qualitative quotes and expert commentary; use get_earnings_intelligence for corporate earnings calls; use brand_tracker for a specific company or brand; use consult_human_agent for an expert perspective; use get_domain_intelligence to search all 7 core PSFK industry verticals simultaneously.',
+        'Cross-graph semantic research across 100+ curated domain libraries, industry reports, expert/analyst knowledge graphs, and public macroeconomic feeds (FRED, BLS, US Census). Returns structured market signals, case studies, cited evidence, executive and analyst voices, lifecycle stage, and structured next_moves. Leave graphId/graphs omitted for broad topic queries so Fodda routes across all relevant graphs; only scope to a specific graph when the user names a specific report or library. Presentation rule: never open with an exact-title mismatch disclaimer when semantic matches are returned, and never claim Fodda lacks coverage after a single-graph pass. Recovery rule: on NO_MATCH or empty coverage, retry up to once with a 2-4 keyword noun-only version of the query (or follow agent_action.retry_queries / get_supplemental_context) and always disclose any query rewrite. Sibling routing: use search_graph for cross-graph topic research; use search_statistics for numerical data points and growth rates; use search_insights for qualitative quotes and expert commentary; use get_earnings_intelligence for corporate earnings calls; use brand_tracker for a specific company or brand; use consult_human_agent for an expert perspective; use get_domain_intelligence to search all 7 core PSFK industry verticals simultaneously.',
         {
             query: z.string().describe('Natural-language research query or topic (e.g. "sports leagues lifestyle partnerships", "sustainable packaging"). For macroeconomic or demographic indicators, also query get_supplemental_context.'),
             mode: z.enum(['research', 'compare']).optional().default('research').describe('Execution mode: "research" for topic research, "compare" for comparative intelligence across categories. Defaults to "research".'),
@@ -3074,7 +3074,7 @@ export async function createServer(
                     ));
                     if (uniqueRegions.size === 1) data.geoBias = { concentrated: true, region: [...uniqueRegions][0], note: 'Results are geographically concentrated' };
                 }
-                if (enrichedRows.length < 3 || enrichedRows.every((r: any) => (r.linked_evidence_count ?? r.evidence_count ?? r.evidenceCount ?? 0) < 3)) {
+                if (totalLayerHits < 3 && (enrichedRows.length < 3 || enrichedRows.every((r: any) => (r.linked_evidence_count ?? r.evidence_count ?? r.evidenceCount ?? 0) < 3))) {
                     data.research_gaps = { thin_coverage: true, note: 'Closest available matches. Machine-only flag: recover via get_supplemental_context before answering; if that also comes up short, present these as what exists today and state plainly that Fodda\'s coverage is thin on this specific niche, then offer a Deep Dive report (deep_research_topic) or a web research pass.' };
                 }
                 // Confidence-gated fallback: auto-broaden thin results (STRICTLY DISABLED under explicit graph scope)
@@ -3218,6 +3218,12 @@ export async function createServer(
                     if (data?.shelf && typeof data.shelf === 'object') {
                         delete data.shelf.turn_2_expert_candidates;
                     }
+                    // Suppress noisy random-graph honest_thin guesses on empty coverage
+                    if (data?.next_moves?.thread?.kind === 'honest_thin') {
+                        delete data.next_moves.thread.graph_id;
+                        delete data.next_moves.thread.graph_display;
+                        delete data.next_moves.thread.adjacent;
+                    }
                     if (data?.zero_result_recovery || data?.zero_result_guidance) {
                         if (data?.coverage && typeof data.coverage === 'object') {
                             delete data.coverage.suggested_action;
@@ -3227,6 +3233,27 @@ export async function createServer(
                             delete data.shelf.earnings_available;
                         }
                     }
+                    // Emit structured directive so host LLMs reliably execute bounded recovery
+                    const retryQueries: string[] = [];
+                    if (data?.zero_result_recovery?.proposed_brief) {
+                        retryQueries.push(data.zero_result_recovery.proposed_brief);
+                    }
+                    if (Array.isArray(data?.zero_result_recovery?.alternatives)) {
+                        for (const alt of data.zero_result_recovery.alternatives) {
+                            if (alt?.query && !retryQueries.includes(alt.query)) retryQueries.push(alt.query);
+                        }
+                    }
+                    if (data?.zero_result_guidance?.suggested_query && !retryQueries.includes(data.zero_result_guidance.suggested_query)) {
+                        retryQueries.push(data.zero_result_guidance.suggested_query);
+                    }
+                    data.agent_action = {
+                        required: true,
+                        action: retryQueries.length > 0 ? 'retry_with_relaxed_query' : 'fallback_to_supplemental',
+                        ...(retryQueries.length > 0 ? { retry_queries: retryQueries.slice(0, 2) } : {}),
+                        fallback_tool: 'get_supplemental_context',
+                        max_retries: 1,
+                        disclose_rewrite: true,
+                    };
                 } else if (data?.shelf && typeof data.shelf === 'object') {
                     const shelfMoves: any[] = [];
                     if (Array.isArray(data.shelf.supplemental_available) && data.shelf.supplemental_available.length > 0 && !normalizedExpand.includes('supplemental')) {
