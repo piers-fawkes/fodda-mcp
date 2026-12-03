@@ -3048,6 +3048,23 @@ export async function createServer(
                     data._attribution = `Data sourced from ${primaryGraphName}`;
                 }
 
+                if (Array.isArray(data?.signals)) {
+                    data.signals = data.signals.map((sig: any) => {
+                        if (!sig || !Array.isArray(sig.voices) || sig.voices.length <= 1) return sig;
+                        const seenVoices = new Set<string>();
+                        const dedupedVoices = sig.voices.filter((v: any) => {
+                            const speaker = String(v?.speaker || v?.name || v?.attribution || '').toLowerCase().trim();
+                            const text = String(v?.quote || v?.text || v?.summary || v?.claim || '').toLowerCase().trim().slice(0, 80);
+                            const key = `${speaker}::${text}`;
+                            if (!speaker && !text) return true;
+                            if (seenVoices.has(key)) return false;
+                            seenVoices.add(key);
+                            return true;
+                        });
+                        return { ...sig, voices: dedupedVoices };
+                    });
+                }
+
                 // Suggested next prompts
                 const rows = data.rows || [];
                 const prompts: { label: string; prompt: string; type: string }[] = [];

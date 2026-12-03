@@ -2293,7 +2293,7 @@ export async function generateNextMoves(
         ? `Want this cut to ${options.knownBrand} specifically?`
         : `If you tell me the brand or brief you're working on, I'll cut this to that.`;
 
-    const cleanTopic = options?.knownBrand || options?.brandDisplayName || nextMoves.thread?.theme || query.trim();
+    const cleanTopic = options?.knownBrand || options?.brandDisplayName || (query.trim().length > 0 ? query.trim() : nextMoves.thread?.theme) || query.trim();
     const isOnRequestExpert = specific.expert?.status === 'on_request';
     const isExpertHuman = specific.expert?.category === 'human_agent' || specific.expert?.consult_tool === 'consult_human_agent';
 
