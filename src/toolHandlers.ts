@@ -2918,7 +2918,12 @@ export async function createServer(
                                 ...(Array.isArray(evObj.statistics) ? evObj.statistics : []),
                                 ...(Array.isArray(evObj.quotes) ? evObj.quotes : []),
                                 ...(Array.isArray(evObj.analysis) ? evObj.analysis : []),
-                            ];
+                            ].map((ev: any) => ({
+                                ...ev,
+                                url: ev?.url || ev?.source_url || ev?.link || null,
+                                source: ev?.source || ev?.publication || ev?.publisher || null,
+                                summary: ev?.summary || ev?.snippet || ev?.excerpt || null,
+                            }));
                         }
                         trimmed._use_this_graphId = row.graphId || row.graph_id || targetGraphId;
                         if (!trimmed.graphId && trimmed._use_this_graphId) trimmed.graphId = trimmed._use_this_graphId;
@@ -2977,7 +2982,7 @@ export async function createServer(
                         trimmed.freshnessDays = reconcileFreshnessDays(trimmed, enrichNow);
                         // Filter & rank evidence to prioritize relevant proofs and tier-consistent items
                         const rawEvidence = Array.isArray(trimmed.evidence) ? trimmed.evidence : [];
-                        const rawEvidenceCount = rawEvidence.length || (trimmed.evidence_count || trimmed.evidenceCount || 0);
+                        const rawEvidenceCount = Math.max(rawEvidence.length, Number(trimmed.evidence_count || trimmed.evidenceCount || 0));
                         trimmed.linked_evidence_count = rawEvidenceCount;
 
                         if (include_evidence !== false && rawEvidence.length > 0) {
