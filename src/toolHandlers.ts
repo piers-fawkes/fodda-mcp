@@ -917,6 +917,21 @@ export async function createServer(
         }
         return null;
     };
+    const hasNonEmptyToolPayload = (payload: any): boolean => {
+        if (!payload || typeof payload !== 'object' || payload.error) return false;
+        if (Array.isArray(payload)) return payload.length > 0;
+        const arrayKeys = ['rows', 'results', 'trends', 'signals', 'reports', 'statistics', 'insights', 'evidence', 'articles', 'voices', 'quotes', 'data', 'earnings', 'divergences', 'validated_trends', 'companies'];
+        for (const k of arrayKeys) {
+            if (Array.isArray(payload[k]) && payload[k].length > 0) return true;
+        }
+        if (typeof payload.source_coverage?.returned === 'number') return payload.source_coverage.returned > 0;
+        if (typeof payload.total === 'number' && payload.total > 0) return true;
+        if (typeof payload.count === 'number' && payload.count > 0) return true;
+        if (payload.snapshot && typeof payload.snapshot === 'object' && Object.keys(payload.snapshot).length > 0) return true;
+        if (payload.company || payload.ticker || payload.summary || payload.answer) return true;
+        return false;
+    };
+
     // Settlement-as-gate: SPT sessions await the charge and WITHHOLD the result if it fails;
     // credit sessions bounded-await the meter (1500ms ceiling) so Cloud Run flushes debits reliably
     // before CPU throttle drops async operations.
@@ -2668,15 +2683,18 @@ export async function createServer(
             use_semantic: z.boolean().optional().describe('Whether to use semantic search (default true)'),
             include_evidence: z.boolean().optional().describe('If true, batch-fetch supporting evidence articles inline with results. Default: true.'),
             include_voices: z.boolean().optional().default(true).describe('If true, include cited executive and analyst quotes on each trend row. Default: true.'),
+            expand: z.array(z.enum(['supplemental', 'earnings'])).optional().describe("Optional Step-2 expansion layers. Omit on first search to run fast single-pass cross-graph intelligence (Signals + Industry Reports + Statistics/Voices + shelf preview); pass ['supplemental'] and/or ['earnings'] on follow-up turns (or when full multi-layer pull is explicitly requested) to fetch live institutional feeds or corporate earnings Q&A."),
+            include_core: z.boolean().optional().default(true).describe("Default true. Set false when calling search_graph with expand on Turn 2+ to fetch only the expanded layer(s) without re-running core graph search."),
             skip_skills: z.boolean().optional().describe('If true, skip applying any enabled search enhancement skills for this query only. Use when you want raw, un-enhanced graph results. Default: false.')
         },
         { title: 'Search Knowledge Graph', readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-        async ({ mode, graphs, graphId, graph, graph_id, sector, query, userId: uid, limit, use_semantic, include_evidence, include_voices, skip_skills }: any) => {
+        async ({ mode, graphs, graphId, graph, graph_id, sector, query, userId: uid, limit, use_semantic, include_evidence, include_voices, expand, include_core, skip_skills }: any) => {
             const SEARCH_GRAPH_TIMEOUT_MS = 25000;
             const startTime = Date.now();
             const getRemainingTime = () => Math.max(0, SEARCH_GRAPH_TIMEOUT_MS - (Date.now() - startTime));
 
             let coreData: any = null;
+            let resolvedBillableLayers: number | undefined = undefined;
             let deadlineTimer: NodeJS.Timeout | undefined;
             const deadlinePromise = new Promise<{ __isDeadline: true }>((resolve) => {
                 deadlineTimer = setTimeout(() => resolve({ __isDeadline: true }), SEARCH_GRAPH_TIMEOUT_MS);
@@ -2684,7 +2702,10 @@ export async function createServer(
 
             const targetGraphId = graphId || graph || graph_id;
 
-            const recordTopicResearchCharge = async () => {
+            const recordTopicResearchCharge = async (overrideUnits?: number) => {
+                const units = typeof overrideUnits === 'number'
+                    ? overrideUnits
+                    : (typeof resolvedBillableLayers === 'number' ? resolvedBillableLayers : 1);
                 const chargeRes = await boundedChargeQuery({
                     queryTypeCode: 'topic_research',
                     apiKey,
@@ -2692,6 +2713,7 @@ export async function createServer(
                     query,
                     foddaRequest,
                     spt: sptCtx?.token,
+                    billableUnitsOverride: units,
                 }, 1500, 'search_graph');
                 if (chargeRes?.firstOverageChargeNotice) {
                     lastTurnOverageNotice = FIRST_OVERAGE_CHARGE_NOTICE_BLOCK;
@@ -2769,326 +2791,106 @@ export async function createServer(
                     scopedGraphs = available;
                 }
 
-                // If explicit scope, or no targetGraphId / deprecated 'psfk', use fan-out
-                if (scopedGraphs || !targetGraphId || targetGraphId === 'psfk') {
-                    // Step 1: explicit scope searches exactly those graphs; otherwise
-                    // score query against graph metadata to find relevant graphs
-                    const relevantGraphs = scopedGraphs
-                        ? scopedGraphs.map(g => ({ graph: g, score: 1.0, graphTier: classifyGraphTier(g), isDirectMatch: true }))
-                        : getRelevantGraphs(query);
-                    const graphsToSearch = relevantGraphs.map(r => ({
-                        ...r.graph,
-                        relevanceScore: r.score
-                    }));
-                    searchedGraphs = graphsToSearch;
+                // ── Stepped Unified Search (POST /v1/search) ──
+                const normalizedExpand = Array.isArray(expand)
+                    ? [...new Set(expand.filter((x: any) => x === "supplemental" || x === "earnings"))]
+                    : [];
+                const effectiveIncludeCore = include_core !== false;
+                const unifiedSearchBody: Record<string, any> = {
+                    query,
+                    limit: effectiveLimit,
+                    include_core: effectiveIncludeCore,
+                    ...(normalizedExpand.length > 0 ? { expand: normalizedExpand } : {}),
+                    ...(sector ? { sector } : {}),
+                    ...(explicitScope
+                        ? { graph_ids: explicitScope }
+                        : (targetGraphId && targetGraphId !== "psfk" ? { graph_id: targetGraphId } : {})),
+                };
 
-                    const perGraphLimit = Math.max(5, Math.ceil(effectiveLimit / Math.max(graphsToSearch.length, 1)));
-                    const PRIMARY_FANOUT_TIMEOUT_MS = Math.min(15000, Math.max(2000, getRemainingTime() - 4000));
-                    const PER_GRAPH_TIMEOUT_MS = Math.min(12000, Math.max(1500, PRIMARY_FANOUT_TIMEOUT_MS - 1000));
-                    let primaryTimer: NodeJS.Timeout | undefined;
-                    const primaryTimeoutPromise = new Promise<never>((_, reject) => {
-                        primaryTimer = setTimeout(() => reject(new Error('primary graph fanout search timeout')), PRIMARY_FANOUT_TIMEOUT_MS);
-                    });
-                    let results: PromiseSettledResult<any>[];
-                    try {
-                        results = await Promise.race([
-                            Promise.allSettled(
-                                graphsToSearch.map(g => {
-                                    let graphTimer: NodeJS.Timeout | undefined;
-                                    const graphTimeout = new Promise<never>((_, reject) => {
-                                        graphTimer = setTimeout(() => reject(new Error(`graph ${g.graph_id} search timeout (${PER_GRAPH_TIMEOUT_MS}ms)`)), PER_GRAPH_TIMEOUT_MS);
-                                    });
-                                    return Promise.race([
-                                        foddaRequest('POST', `/v1/graphs/${encodeURIComponent(g.graph_id)}/search`, apiKey, resolveUserId(userId, uid), { ...body, limit: perGraphLimit }),
-                                        graphTimeout
-                                    ]).finally(() => {
-                                        if (graphTimer) clearTimeout(graphTimer);
-                                    });
-                                })
-                            ),
-                            primaryTimeoutPromise
-                        ]);
-                        if (primaryTimer) clearTimeout(primaryTimer);
-                    } catch (e: any) {
-                        if (primaryTimer) clearTimeout(primaryTimer);
-                        console.error(`[search_graph] Fanout primary search error/timeout: ${e.message}`);
-                        results = [];
-                    }
-                    // Merge rows, deduplicate by trendId + near-duplicate name detection
-                    const allRows: any[] = [];
-                    // Capture any per-graph rejection caused by credit/quota exhaustion, so an
-                    // out-of-credits state is surfaced explicitly instead of masquerading as an
-                    // empty NO_MATCH coverage gap (the fan-out otherwise swallows rejections).
-                    let creditRejection: any = null;
-                    const seen = new Set<string>();
-                    const seenNames: string[] = []; // for near-duplicate check
-                    const nameTokens = (name: string) => new Set(name.toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(t => t.length > 2));
-                    const isSemDuplicate = (nameA: string, nameB: string): boolean => {
-                        const tokA = nameTokens(nameA);
-                        const tokB = nameTokens(nameB);
-                        if (tokA.size === 0 || tokB.size === 0) return false;
-                        const overlap = [...tokA].filter(t => tokB.has(t)).length;
-                        return overlap / Math.min(tokA.size, tokB.size) > 0.6;
+                const PRIMARY_SEARCH_TIMEOUT_MS = Math.min(15000, Math.max(2000, getRemainingTime() - 4000));
+                let primaryTimer: NodeJS.Timeout | undefined;
+                const primaryTimeoutPromise = new Promise<never>((_, reject) => {
+                    primaryTimer = setTimeout(() => reject(new Error("primary graph search timeout")), PRIMARY_SEARCH_TIMEOUT_MS);
+                });
+                const apiData: any = await Promise.race([
+                    foddaRequest("POST", "/v1/search", apiKey, resolveUserId(userId, uid), unifiedSearchBody),
+                    primaryTimeoutPromise,
+                ]).finally(() => {
+                    if (primaryTimer) clearTimeout(primaryTimer);
+                });
+
+                // Preserve explicit scope unavailable contract (0 calls billed)
+                if (
+                    apiData?.dataStatus === "SCOPE_UNAVAILABLE" ||
+                    apiData?.status === "scope_unavailable" ||
+                    apiData?.coverage?.status === "scope_unavailable"
+                ) {
+                    return {
+                        content: [{
+                            type: "text" as const,
+                            text: JSON.stringify({
+                                rows: [],
+                                total: 0,
+                                dataStatus: "SCOPE_UNAVAILABLE",
+                                unavailable_graphs: apiData?.unavailable_graphs || unavailableGraphs,
+                                message: apiData?.message || "None of the requested graphs are searchable. No other graphs were substituted. Call list_graphs for available graph ids.",
+                            }, null, 2)
+                        }]
                     };
-                    for (let i = 0; i < results.length; i++) {
-                        const r = results[i]!;
-                        if (r.status !== 'fulfilled') {
-                            if (!creditRejection && classifyAccessError((r as PromiseRejectedResult).reason) === 'credits') {
-                                creditRejection = (r as PromiseRejectedResult).reason;
-                            }
-                            continue;
-                        }
-                        const fulfilled = r as PromiseFulfilledResult<any>;
-                        const val = fulfilled.value;
-                        const rows = Array.isArray(val) ? val : (val?.rows || []);
-                        const graphMeta = relevantGraphs[i];
-                        const graphTotal = val?.total ?? (Array.isArray(val) ? val.length : (val?.rows?.length || 0));
-                        const graphOnTopicTotal = val?.on_topic_total ?? val?.total_count ?? graphTotal;
-
-                        // Item 5: Drop rows from any graph whose on_topic_total === 0 before diversity reranking,
-                        // EXCEPT when:
-                        // (1) Graph was explicitly scoped by the caller (scopedGraphs is active)
-                        // (2) Graph was scored as a direct match by the router (graphMeta?.isDirectMatch)
-                        // (3) Any row from the graph has high semantic similarity (>= 0.75), indicating the API's
-                        //     title-match low-coverage threshold was triggered even though semantic retrieval succeeded.
-                        const hasHighSemanticMatch = rows.some((r: any) => (r.semantic_score || r._score || 0) >= 0.75);
-                        if (!scopedGraphs && !graphMeta?.isDirectMatch && !hasHighSemanticMatch && typeof val?.on_topic_total === 'number' && val.on_topic_total === 0) {
-                            console.error(`[fanout] dropped ${rows.length} zero-on-topic rows from ${graphMeta?.graph?.graph_id || 'unknown'}`);
-                            continue;
-                        }
-
-                        for (const row of rows) {
-                            const key = row.trendId || row.node_id || row.trendName || `${row.name}_${row.signal_score}`;
-                            if (seen.has(String(key))) continue;
-                            // Near-duplicate name check
-                            const rowName = row.trendName || row.name || '';
-                            if (rowName && seenNames.some(n => isSemDuplicate(n, rowName))) continue;
-                            seen.add(String(key));
-                            if (rowName) seenNames.push(rowName);
-                            // Attach per-graph totals from API envelope so each graph's remainder can be computed
-                            row.on_topic_total = graphOnTopicTotal;
-                            row.total = graphTotal;
-                            // Tag with source tier and label for editorial composition
-                            if (graphMeta) {
-                                const g = graphMeta.graph;
-                                row.source_tier = graphMeta.graphTier;
-                                row.source_label = g.graph_type === 'domain'
-                                    ? `${g.name} (PSFK Living)`
-                                    : g.graph_type === 'expert' && graphMeta.graphTier === 'living'
-                                        ? `${g.name} (Living Expert)`
-                                        : g.graph_type === 'expert'
-                                            ? `${g.name} (Expert)`
-                                            : `${g.name} (${g.company || 'Report'})`;
-                            }
-                            allRows.push(row);
-                        }
-                    }
-
-                    const tokens = specificQueryTokens(query);
-                    const catalog = getGraphs();
-                    const isRowDirectMatch = (row: any) => rowHasDirectTokenMatch(row, tokens);
-                    const isRowOnTopic = (row: any) =>
-                        rowMatchesQueryTokens(row, tokens, catalog) ||
-                        (rowScore(row) >= 0.75 * (TIER_NOMINAL_SCORE[resolveRowTier(row, searchedGraphs, catalog)] ?? 0.8));
-
-                    allRows.sort((a, b) => {
-                        // 1. Category/market tier fit (e.g. luxury vs budget)
-                        const tierFitA = computeTierFit(a, query);
-                        const tierFitB = computeTierFit(b, query);
-                        if (Math.abs(tierFitB - tierFitA) > 0.15) return tierFitB - tierFitA;
-
-                        // 2. Direct niche token match tier (ranks direct keyword/sector matches above mega-trends)
-                        const directA = isRowDirectMatch(a) ? 1 : 0;
-                        const directB = isRowDirectMatch(b) ? 1 : 0;
-                        if (directA !== directB) return directB - directA;
-
-                        // 3. On-topic tier
-                        const onTopicA = isRowOnTopic(a) ? 1 : 0;
-                        const onTopicB = isRowOnTopic(b) ? 1 : 0;
-                        if (onTopicA !== onTopicB) return onTopicB - onTopicA;
-
-                        const relA = a.relevance_score || a.semantic_score || a._score || 0;
-                        const relB = b.relevance_score || b.semantic_score || b._score || 0;
-                        // Primary: relevance score (includes evidence + freshness from API)
-                        if (Math.abs(relB - relA) > 0.05) return relB - relA;
-                        // Tiebreaker: prefer more recent content
-                        const daysA = reconcileFreshnessDays(a) ?? 999;
-                        const daysB = reconcileFreshnessDays(b) ?? 999;
-                        if (daysA !== daysB) return daysA - daysB;
-                        return (b.signal_score || 0) - (a.signal_score || 0);
-                    });
-                    // Diagnostic: check freshnessDays flow
-                    console.error(`[search_graph] Freshness check (top 3):`, allRows.slice(0, 3).map(r => ({
-                        name: (r.trendName || r.label || '?').slice(0, 30),
-                        freshnessDays: r.freshnessDays,
-                        updated_at: r.updated_at,
-                        freshnessDate: r.freshnessDate,
-                        lastSeen: r.lastSeen,
-                        rel: r.relevance_score,
-                    })));
-
-                    // ── Quality-gated diversity reranking ──
-                    // When one graph dominates >50% of top results, promote competitive
-                    // results from underrepresented graphs. Never forces thin/low-quality
-                    // results — only swaps when the alternative is within 15% of the
-                    // dominant graph's weakest included result.
-                    const diversified = (() => {
-                        const candidate = allRows.slice(0, effectiveLimit);
-                        if (candidate.length < 4 || graphsToSearch.length < 3) return candidate;
-
-                        const getGraphId = (r: any) => r.graphId || r._use_this_graphId || 'unknown';
-                        const getScore = (r: any) => r.relevance_score || r.semantic_score || r._score || 0;
-
-                        // Count per-graph representation in the top N
-                        const graphCounts: Record<string, number> = {};
-                        for (const row of candidate) {
-                            const gid = getGraphId(row);
-                            graphCounts[gid] = (graphCounts[gid] || 0) + 1;
-                        }
-
-                        // Find the dominant graph (if any holds >50%)
-                        const dominantEntry = Object.entries(graphCounts)
-                            .sort((a, b) => b[1] - a[1])[0];
-                        if (!dominantEntry || dominantEntry[1] <= candidate.length * 0.5) return candidate;
-
-                        const [dominantGraphId, dominantCount] = dominantEntry;
-                        const dominantCap = Math.max(2, Math.ceil(candidate.length * 0.4)); // allow up to 40%
-
-                        if (dominantCount <= dominantCap) return candidate;
-
-                        // Find the weakest score from the dominant graph in the current results
-                        const dominantScores = candidate
-                            .filter(r => getGraphId(r) === dominantGraphId)
-                            .map(r => getScore(r));
-                        const dominantFloor = Math.min(...dominantScores);
-
-                        // Quality threshold: alternatives must score within 15% of the dominant floor
-                        const qualityThreshold = dominantFloor * 0.85;
-
-                        // Collect competitive alternatives from the overflow pool
-                        const overflow = allRows.slice(effectiveLimit);
-                        const alternatives = overflow
-                            .filter(r => getGraphId(r) !== dominantGraphId && getScore(r) >= qualityThreshold)
-                            .sort((a, b) => {
-                                const directA = isRowDirectMatch(a) ? 1 : 0;
-                                const directB = isRowDirectMatch(b) ? 1 : 0;
-                                if (directA !== directB) return directB - directA;
-
-                                const onTopicA = isRowOnTopic(a) ? 1 : 0;
-                                const onTopicB = isRowOnTopic(b) ? 1 : 0;
-                                if (onTopicA !== onTopicB) return onTopicB - onTopicA;
-                                return getScore(b) - getScore(a);
-                            });
-
-                        if (alternatives.length === 0) return candidate;
-
-                        // Build the diversified list: keep dominant up to cap, backfill with alternatives
-                        const result: any[] = [];
-                        let dominantUsed = 0;
-                        const altQueue = [...alternatives];
-
-                        for (const row of candidate) {
-                            if (getGraphId(row) === dominantGraphId) {
-                                if (dominantUsed < dominantCap) {
-                                    result.push(row);
-                                    dominantUsed++;
-                                } else if (altQueue.length > 0) {
-                                    const alt = altQueue.shift()!;
-                                    if (!isRowOnTopic(alt) && isRowOnTopic(row)) {
-                                        result.push(row);
-                                    } else {
-                                        result.push(alt);
-                                    }
-                                } else {
-                                    result.push(row); // no alternatives left, keep original
-                                }
-                            } else {
-                                result.push(row);
-                            }
-                        }
-
-                        const promotedCount = dominantCount - dominantCap;
-                        const actualPromoted = Math.min(promotedCount, alternatives.length);
-                        if (actualPromoted > 0) {
-                            console.error(`[diversity] Reranked: ${dominantGraphId} capped from ${dominantCount}→${dominantCap} results, promoted ${actualPromoted} competitive alternative(s) (quality floor: ${qualityThreshold.toFixed(2)})`);
-                        }
-
-                        return result;
-                    })();
-
-                    const finalRows = diversified.slice(0, effectiveLimit);
-                    const actualSourceGraphs = [...new Set(finalRows.map((r: any) => r.graphId || r._use_this_graphId).filter(Boolean))];
-                    // If the fan-out came back empty ONLY because credit/quota blocked the calls,
-                    // surface that explicitly — never let it read as a "no coverage" gap.
-                    if (allRows.length === 0 && creditRejection) {
-                        const trialResult = await handleTrialCreditExhaustion(creditRejection, apiKey, userId, sessionSource);
-                        if (trialResult) return trialResult;
-                        return await handleAccessError(creditRejection, 'search_graph', userId, apiKey, sessionSource);
-                    }
-                    const fanoutTotal = results.filter(r => r.status === 'fulfilled').reduce((sum, r: any) => sum + (r.value?.total || r.value?.rows?.length || (Array.isArray(r.value) ? r.value.length : 0)), 0);
-                    const fanoutOnTopicTotal = results.filter(r => r.status === 'fulfilled').reduce((sum, r: any) => sum + (r.value?.on_topic_total || r.value?.total_count || r.value?.total || r.value?.rows?.length || (Array.isArray(r.value) ? r.value.length : 0)), 0);
-
-                    // Scoped graphs: track individual graphs that yielded 0 rows
-                    if (scopedGraphs) {
-                        const graphsWithResults = new Set(allRows.map((r: any) => r.graphId || r._use_this_graphId).filter(Boolean));
-                        for (const g of scopedGraphs) {
-                            if (!graphsWithResults.has(g.graph_id)) {
-                                unavailableGraphs.push({
-                                    graph_id: g.graph_id,
-                                    reason: 'no matching trends found in this graph for query'
-                                });
-                            }
-                        }
-                        // Under explicit scope, if no rows were found, fail honestly — NEVER substitute retail
-                        if (allRows.length === 0) {
-                            return {
-                                content: [{
-                                    type: 'text' as const,
-                                    text: JSON.stringify({
-                                        rows: [],
-                                        total: 0,
-                                        dataStatus: 'SCOPE_UNAVAILABLE',
-                                        unavailable_graphs: unavailableGraphs,
-                                        message: `None of the requested graphs returned matching trends for query "${query}". No other graphs were substituted. Call list_graphs for available graph ids.`,
-                                    }, null, 2)
-                                }]
-                            };
-                        }
-                    }
-
-                    const fulfilledResults = results.filter(r => r.status === 'fulfilled') as PromiseFulfilledResult<any>[];
-                    const firstBilling = fulfilledResults.find(r => r.value?.billing)?.value?.billing;
-                    const firstUsage = fulfilledResults.find(r => r.value?.usage)?.value?.usage;
-
-                    const actualSearchedGraphIds = graphsToSearch.map((g: any) => g.graph_id).filter(Boolean);
-                    data = {
-                        rows: finalRows,
-                        dataStatus: allRows.length > 0 ? 'ok' : 'NO_MATCH',
-                        _routed_graphs: actualSourceGraphs,
-                        graphs_searched: actualSearchedGraphIds,
-                        total: fanoutTotal,
-                        on_topic_total: fanoutOnTopicTotal,
-                        ...(firstBilling ? { billing: firstBilling } : {}),
-                        ...(firstUsage ? { usage: firstUsage } : {})
-                    };
-                    if (unavailableGraphs.length > 0) data.unavailable_graphs = unavailableGraphs;
-                } else {
-                    const matchedGraph = getGraphs().find(g => g.graph_id === targetGraphId);
-                    if (matchedGraph) {
-                        searchedGraphs = [matchedGraph];
-                    }
-                    const PRIMARY_SINGLE_TIMEOUT_MS = Math.min(15000, Math.max(2000, getRemainingTime() - 4000));
-                    let primaryTimer: NodeJS.Timeout | undefined;
-                    const primaryTimeoutPromise = new Promise<never>((_, reject) => {
-                        primaryTimer = setTimeout(() => reject(new Error('primary graph search timeout')), PRIMARY_SINGLE_TIMEOUT_MS);
-                    });
-                    data = await Promise.race([
-                        foddaRequest('POST', `/v1/graphs/${encodeURIComponent(targetGraphId)}/search`, apiKey, resolveUserId(userId, uid), body),
-                        primaryTimeoutPromise
-                    ]).finally(() => {
-                        if (primaryTimer) clearTimeout(primaryTimer);
-                    });
                 }
+
+                const apiSignals: any[] = Array.isArray(apiData?.signals)
+                    ? apiData.signals
+                    : (Array.isArray(apiData?.rows) ? apiData.rows : []);
+                const apiReports: any[] = Array.isArray(apiData?.reports) ? apiData.reports : [];
+                const apiStatistics: any[] = Array.isArray(apiData?.statistics) ? apiData.statistics : [];
+                const apiSupplemental: any = apiData?.supplemental ?? null;
+                const apiEarnings: any[] = Array.isArray(apiData?.earnings) ? apiData.earnings : [];
+
+                // Combine signals + reports into unified rows for widget/coverage compatibility
+                const combinedRows: any[] = [];
+                const seenRowKeys = new Set<string>();
+                for (const item of [...apiSignals, ...apiReports]) {
+                    if (!item || typeof item !== "object") continue;
+                    const key = String(item.node_id || item.trendId || item.id || item.title || item.trendName || Math.random());
+                    if (seenRowKeys.has(key)) continue;
+                    seenRowKeys.add(key);
+                    combinedRows.push(item);
+                }
+
+                const apiGraphsSearched: string[] = Array.isArray(apiData?.graphs_searched)
+                    ? apiData.graphs_searched
+                    : (Array.isArray(apiData?.coverage?.graphs_searched) ? apiData.coverage.graphs_searched : []);
+                const catalogById = new Map(getGraphs().map((g: any) => [g.graph_id, g]));
+                searchedGraphs = apiGraphsSearched.map((gid: string) => catalogById.get(gid) || { graph_id: gid });
+                if (searchedGraphs.length === 0 && targetGraphId && targetGraphId !== "psfk") {
+                    const matched = catalogById.get(targetGraphId);
+                    if (matched) searchedGraphs = [matched];
+                }
+
+                const totalLayerHits = combinedRows.length + apiStatistics.length + (apiSupplemental ? 1 : 0) + apiEarnings.length;
+                resolvedBillableLayers = typeof apiData?.billing?.calls_billed === "number"
+                    ? apiData.billing.calls_billed
+                    : (totalLayerHits > 0 ? 1 : 0);
+
+                data = {
+                    rows: combinedRows,
+                    signals: apiSignals,
+                    reports: apiReports,
+                    statistics: apiStatistics,
+                    ...(apiSupplemental ? { supplemental: apiSupplemental } : {}),
+                    ...(apiEarnings.length > 0 ? { earnings: apiEarnings } : {}),
+                    ...(apiData?.triangulation ? { triangulation: apiData.triangulation } : {}),
+                    ...(apiData?.shelf ? { shelf: apiData.shelf } : {}),
+                    ...(apiData?.zero_result_guidance ? { zero_result_guidance: apiData.zero_result_guidance } : {}),
+                    ...(apiData?.billing ? { billing: apiData.billing } : {}),
+                    ...(apiData?.usage ? { usage: apiData.usage } : {}),
+                    graphs_searched: apiGraphsSearched,
+                    dataStatus: totalLayerHits > 0 ? "ok" : (apiData?.dataStatus || "NO_MATCH"),
+                    total: apiData?.total ?? combinedRows.length,
+                    on_topic_total: apiData?.on_topic_total ?? combinedRows.length,
+                };
+                if (unavailableGraphs.length > 0) data.unavailable_graphs = unavailableGraphs;
 
                 // ── Track search for frustration detection ──
                 const effectiveTrackGraphId = targetGraphId || (data?.rows?.[0]?._use_this_graphId) || 'all';
@@ -3409,6 +3211,65 @@ export async function createServer(
                     data = mergeReconPivotsIntoNextMoves(data, reconRefinerResult, 'search_graph', searchRowCount === 0);
                 }
 
+                // Wire zero-cost Step-1 shelf preview into next_moves (no duplicate follow-up sections; never push Experts on Turn 1)
+                const isEmptyCoverage = totalLayerHits === 0 || data?.coverage?.status === 'empty';
+                if (isEmptyCoverage) {
+                    // Preserve commit c3c5dfd empty-coverage & non-conflicting zero_result_recovery hygiene
+                    if (data?.shelf && typeof data.shelf === 'object') {
+                        delete data.shelf.turn_2_expert_candidates;
+                    }
+                    if (data?.zero_result_recovery || data?.zero_result_guidance) {
+                        if (data?.coverage && typeof data.coverage === 'object') {
+                            delete data.coverage.suggested_action;
+                        }
+                        if (data?.shelf && typeof data.shelf === 'object') {
+                            delete data.shelf.supplemental_available;
+                            delete data.shelf.earnings_available;
+                        }
+                    }
+                } else if (data?.shelf && typeof data.shelf === 'object') {
+                    const shelfMoves: any[] = [];
+                    if (Array.isArray(data.shelf.supplemental_available) && data.shelf.supplemental_available.length > 0 && !normalizedExpand.includes('supplemental')) {
+                        const feedNames = data.shelf.supplemental_available.slice(0, 3).map((s: any) => s.name || s.source_id).filter(Boolean).join(', ');
+                        shelfMoves.push({
+                            id: 'expand_supplemental',
+                            label: feedNames ? `Pull live external data (${feedNames})` : 'Pull live institutional & macro data',
+                            why: 'Fetch live external demand and institutional feeds via Step-2 expansion.',
+                            tool: 'search_graph',
+                            arguments: { query, include_core: false, expand: ['supplemental'] },
+                            available: true,
+                        });
+                    }
+                    const hasEarningsShelf = Boolean(
+                        (Array.isArray(data.shelf.earnings_available) && data.shelf.earnings_available.length > 0) ||
+                        (data.shelf.earnings_available && typeof data.shelf.earnings_available === 'object' && !Array.isArray(data.shelf.earnings_available) && (
+                            (Array.isArray(data.shelf.earnings_available.tickers) && data.shelf.earnings_available.tickers.length > 0) ||
+                            data.shelf.earnings_available.available === true
+                        ))
+                    );
+                    if (hasEarningsShelf && !normalizedExpand.includes('earnings')) {
+                        shelfMoves.push({
+                            id: 'expand_earnings',
+                            label: 'Pull verbatim corporate earnings Q&A',
+                            why: 'Pressure-test these signals against executive commentary and analyst Q&A.',
+                            tool: 'search_graph',
+                            arguments: { query, include_core: false, expand: ['earnings'] },
+                            available: true,
+                        });
+                    }
+                    if (shelfMoves.length > 0) {
+                        if (!data.next_moves || typeof data.next_moves !== 'object') {
+                            data.next_moves = { moves: [] };
+                        }
+                        const existingMoves = Array.isArray(data.next_moves.moves) ? data.next_moves.moves : [];
+                        const existingIds = new Set(existingMoves.map((m: any) => m?.id));
+                        data.next_moves.moves = [
+                            ...existingMoves,
+                            ...shelfMoves.filter(m => !existingIds.has(m.id)),
+                        ];
+                    }
+                }
+
                 coreData = data;
                 sessionTracker.postGapToSlack(resolveUserId(userId, uid), 'search_graph', query, data?.coverage);
                 logQueryResult(query, 'search', data?.coverage, searchedGraphs, data?.next_moves);
@@ -3419,43 +3280,12 @@ export async function createServer(
                 // ── Low-credit warning for all users — utilizes dynamic Stripe links from API ──
                 appendUsageWarning(data, resolveUserId(userId), sessionSource);
 
-                // ── Supplemental data — macro context for queries with stats intent or thin coverage ──
-                let supplemental: { google_trends: any; census_retail: any } = { google_trends: null, census_retail: null };
+                // Supplemental data now comes cleanly from Step-2 expand: ['supplemental'] on POST /v1/search
+                const supplemental: { google_trends: any; census_retail: any } = {
+                    google_trends: data?.supplemental?.demand_signals?.google_trends ?? null,
+                    census_retail: data?.supplemental?.economic_context?.census_retail ?? null,
+                };
                 const resultCount = (data?.rows || []).length;
-                const isStatsShaped = /\b(statistic|statistics|stats|percent|percentage|%|number|numbers|market size|market share|spending|spend|revenue|growth|volume|cpi|gdp|index|data point|share of wallet|\$)\b/i.test(query);
-                const isThinCoverage = resultCount < 2 || data?.coverage?.status === 'thin';
-
-                if (resultCount >= 1 && (isStatsShaped || isThinCoverage)) {
-                    if (getRemainingTime() < 5000) {
-                        console.warn(`[search_graph] Skipping supplemental macro fetch: low time budget (${getRemainingTime()}ms remaining)`);
-                    } else {
-                        const SUPPLEMENTAL_TIMEOUT_MS = Math.min(4000, Math.max(1000, getRemainingTime() - 3000));
-                        let suppTimer: NodeJS.Timeout | undefined;
-                        const suppTimeoutPromise = new Promise<never>((_, reject) => {
-                            suppTimer = setTimeout(() => reject(new Error('supplemental fetch timeout (4000ms)')), SUPPLEMENTAL_TIMEOUT_MS);
-                        });
-                        try {
-                            const results = await Promise.race([
-                                Promise.allSettled([
-                                    foddaRequest('GET', `/v1/supplemental/google-trends?query=${encodeURIComponent(query)}&geo=US&timeframe=today+12-m`, apiKey, resolveUserId(userId, uid)),
-                                    foddaRequest('GET', `/v1/supplemental/census/retail-snapshot`, apiKey, resolveUserId(userId, uid)),
-                                ]),
-                                suppTimeoutPromise,
-                            ]);
-                            if (suppTimer) clearTimeout(suppTimer);
-                            const [googleTrendsResult, censusResult] = results;
-                            supplemental = {
-                                google_trends: googleTrendsResult.status === 'fulfilled' ? googleTrendsResult.value : null,
-                                census_retail: censusResult.status === 'fulfilled' ? censusResult.value : null,
-                            };
-                        } catch (suppErr: any) {
-                            if (suppTimer) clearTimeout(suppTimer);
-                            console.error(`[search_graph] Supplemental macro fetch skipped/timed out: ${suppErr.message}`);
-                        }
-                    }
-                } else {
-                    // Skipped for general qualitative trend queries with healthy coverage to eliminate 1-3s latency
-                }
 
                 // ── Skill post-processing — call enabled output skills via Core API ──
                 let skillResults: SkillResult[] = [];
@@ -3738,7 +3568,7 @@ export async function createServer(
                 }
 
                 appendUsageWarning(data, resolveUserId(userId), sessionSource);
-                const withheld = await settleOrWithhold({ queryTypeCode: 'standalone_evidence', apiKey, userId: resolveUserId(userId, uid), query: for_node_id }, 'get_evidence');
+                const withheld = await settleOrWithhold({ queryTypeCode: 'standalone_evidence', apiKey, userId: resolveUserId(userId, uid), query: for_node_id, billableUnitsOverride: hasNonEmptyToolPayload(data) ? 1 : 0 }, 'get_evidence');
                 if (withheld) return withheld;
                 return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
             } catch (err: any) {
@@ -4051,6 +3881,7 @@ export async function createServer(
         let marketData: any = null;
         let recentActivity90d: any = null;
         let apiCompletedCalls = 0;
+        let apiHasEarningsLayer = false;
 
         // ── Strategy 1: Single Cypher endpoint (fast path) ──
         try {
@@ -4066,6 +3897,9 @@ export async function createServer(
             if (typeof cypherData?.usage?.completed_calls === 'number') {
                 apiCompletedCalls = cypherData.usage.completed_calls;
             }
+            const cypherCallDetail = Array.isArray(cypherData?.usage?.completed_call_detail) ? cypherData.usage.completed_call_detail : [];
+            apiHasEarningsLayer = cypherCallDetail.some((d: any) => d?.source === 'earnings' && d?.status === 'success') ||
+                Boolean(cypherData?.earningsTruthLayer || (Array.isArray(cypherData?.earningsIntelligence) && cypherData.earningsIntelligence.length > 0));
 
             if (cypherData?.ok && cypherData.trend_footprint) {
                 usedCypherEndpoint = true;
@@ -4690,7 +4524,9 @@ export async function createServer(
             foddaRequest('GET', `/v1/supplemental/wikipedia/pageviews?articles=${encodeURIComponent(headlineWikiArticle)}&period=monthly`, apiKey, resolveUserId(userId, uid)),
             amazonPromise,
             censusPromise,
-            foddaRequest('GET', `/v1/supplemental/earnings/snapshot?brand=${encodeURIComponent(brandName)}&limit=5`, apiKey, resolveUserId(userId, uid)),
+            !apiHasEarningsLayer
+                ? foddaRequest('GET', `/v1/supplemental/earnings/snapshot?brand=${encodeURIComponent(brandName)}&limit=5`, apiKey, resolveUserId(userId, uid))
+                : Promise.resolve(null),
             compareTrendsPromise,
             compareWikiPromise,
         ]);
@@ -4772,16 +4608,25 @@ export async function createServer(
             return !val.error;
         };
 
-        let mcpCompletedCalls = 0;
-        if (isRetailCPG && isCallCompleted(amazonResult)) mcpCompletedCalls++;
-        if (isRetailCPG && isCallCompleted(beaResult)) mcpCompletedCalls++;
-        if (isCallCompleted(googleTrendsResult)) mcpCompletedCalls++;
-        if (isCallCompleted(wikipediaResult)) mcpCompletedCalls++;
-        if (isCallCompleted(earningsResult)) mcpCompletedCalls++;
-        if (compareBrands.length > 0 && isCallCompleted(compareTrendsResult)) mcpCompletedCalls++;
-        if (compareBrands.length > 0 && isCallCompleted(compareWikiResult)) mcpCompletedCalls++;
+        // 4-Layer Brand Metering: Graph + Market + Earnings + Supplemental (+ optional compare_to)
+        const apiLayerCalls = usedCypherEndpoint
+            ? Math.min(3, Math.max(0, apiCompletedCalls))
+            : (uniqueTrends.length > 0 || uniqueEvidence.length > 0 ? 1 : 0);
 
-        const totalCompletedCalls = apiCompletedCalls + mcpCompletedCalls;
+        const hasValidGoogleTrends = isCallCompleted(googleTrendsResult) && Boolean(profile.supplemental_signals?.google_trends);
+        const hasValidWikipedia = isCallCompleted(wikipediaResult) && Boolean(profile.supplemental_signals?.wikipedia);
+        const hasValidAmazon = isEligibleForRetailSupplemental && isCallCompleted(amazonResult) && Boolean(profile.supplemental_signals?.amazon);
+        const hasValidCensus = isEligibleForRetailSupplemental && isCallCompleted(beaResult) && Boolean(profile.supplemental_signals?.census_retail);
+        const supplementalLayerCall = (hasValidGoogleTrends || hasValidWikipedia || hasValidAmazon || hasValidCensus) ? 1 : 0;
+
+        const fallbackEarningsLayerCall = (!apiHasEarningsLayer && isCallCompleted(earningsResult) && (
+            (Array.isArray((profile as any).earningsIntelligence) && (profile as any).earningsIntelligence.length > 0) ||
+            Boolean((profile as any).earningsTruthLayer)
+        )) ? 1 : 0;
+
+        const compareLayerCall = (compareBrands.length > 0 && (isCallCompleted(compareTrendsResult) || isCallCompleted(compareWikiResult))) ? 1 : 0;
+
+        const totalCompletedCalls = apiLayerCalls + supplementalLayerCall + fallbackEarningsLayerCall + compareLayerCall;
 
         return { profile, widget, EDITORIAL_INSTRUCTION, completedCalls: totalCompletedCalls };
     };
@@ -5112,11 +4957,12 @@ export async function createServer(
                         
                         // ── Query-level billing ──
                         let overageNotice = false;
+                        const suppUnits = hasNonEmptyToolPayload(data) ? 1 : 0;
                         if (sptCtx) {
-                            const r = await chargeQuery({ queryTypeCode: 'standalone_supplemental', apiKey, userId: resolveUserId(userId, uid), query, foddaRequest, spt: sptCtx.token });
+                            const r = await chargeQuery({ queryTypeCode: 'standalone_supplemental', apiKey, userId: resolveUserId(userId, uid), query, foddaRequest, spt: sptCtx.token, billableUnitsOverride: suppUnits });
                             if (r?.firstOverageChargeNotice) overageNotice = true;
                         } else {
-                            const r = await boundedChargeQuery({ queryTypeCode: 'standalone_supplemental', apiKey, userId: resolveUserId(userId, uid), query, foddaRequest }, 1500, 'supplemental');
+                            const r = await boundedChargeQuery({ queryTypeCode: 'standalone_supplemental', apiKey, userId: resolveUserId(userId, uid), query, foddaRequest, billableUnitsOverride: suppUnits }, 1500, 'supplemental');
                             if (r?.firstOverageChargeNotice) overageNotice = true;
                         }
 
@@ -5254,7 +5100,7 @@ export async function createServer(
                 const rawDomainCount = Array.isArray(data?.rows) ? data.rows.length : (Array.isArray(data?.trends) ? data.trends.length : 0);
                 sessionTracker.trackSearch(query, 'domain', rawDomainCount);
 
-                const domainWithheld = await settleOrWithhold({ queryTypeCode: 'domain_intelligence', apiKey, userId: resolveUserId(userId, uid), query }, 'get_domain_intelligence');
+                const domainWithheld = await settleOrWithhold({ queryTypeCode: 'domain_intelligence', apiKey, userId: resolveUserId(userId, uid), query, billableUnitsOverride: hasNonEmptyToolPayload(data) ? 1 : 0 }, 'get_domain_intelligence');
                 if (domainWithheld) return domainWithheld;
 
                 const searchedGraphs = getLiveGraphs().filter(g => g.graph_type === 'domain');
@@ -5413,7 +5259,7 @@ export async function createServer(
                 });
 
                 const data = await foddaRequest('POST', '/v1/search/report', apiKey, resolveUserId(userId, uid), body);
-                const reportWithheld = await settleOrWithhold({ queryTypeCode: 'report_intelligence', apiKey, userId: resolveUserId(userId, uid), query }, 'get_report_intelligence');
+                const reportWithheld = await settleOrWithhold({ queryTypeCode: 'report_intelligence', apiKey, userId: resolveUserId(userId, uid), query, billableUnitsOverride: hasNonEmptyToolPayload(data) ? 1 : 0 }, 'get_report_intelligence');
                 if (reportWithheld) return reportWithheld;
 
                 const searchedGraphs = getLiveGraphs().filter(g => g.graph_type === 'industry report');
@@ -6890,7 +6736,7 @@ export async function createServer(
                 if (data && typeof data === 'object') {
                     data.theme = getFoddaTheme(graph_id || 'retail');
                 }
-                const statsWithheld = await settleOrWithhold({ queryTypeCode: 'standalone_statistics', apiKey, userId: resolveUserId(userId, uid), query }, 'search_statistics');
+                const statsWithheld = await settleOrWithhold({ queryTypeCode: 'standalone_statistics', apiKey, userId: resolveUserId(userId, uid), query, billableUnitsOverride: hasNonEmptyToolPayload(data) ? 1 : 0 }, 'search_statistics');
                 if (statsWithheld) return statsWithheld;
                 const isFallbackTrendNodes = Boolean(
                     data?._fallback_note ||
@@ -6984,7 +6830,7 @@ export async function createServer(
                     ? `/v1/graphs/${encodeURIComponent(graph_id)}/statistics?${params.toString()}`
                     : `/v1/statistics?${params.toString()}`;
                 const data = await foddaRequest('GET', path, apiKey, resolveUserId(userId, uid));
-                const insightsWithheld = await settleOrWithhold({ queryTypeCode: 'standalone_insights', apiKey, userId: resolveUserId(userId, uid), query }, 'search_insights');
+                const insightsWithheld = await settleOrWithhold({ queryTypeCode: 'standalone_insights', apiKey, userId: resolveUserId(userId, uid), query, billableUnitsOverride: hasNonEmptyToolPayload(data) ? 1 : 0 }, 'search_insights');
                 if (insightsWithheld) return insightsWithheld;
 
                 const searchedGraphs = graph_id
@@ -7204,7 +7050,7 @@ export async function createServer(
                 const data = await foddaRequest('GET', `/v1/supplemental/earnings/snapshot${qs ? '?' + qs : ''}`, apiKey, resolveUserId(userId, uid));
 
                 // ── Query-level billing (settlement gates delivery for SPT) ──
-                const earningsWithheld = await settleOrWithhold({ queryTypeCode: 'earnings_intelligence', apiKey, userId: resolveUserId(userId, uid), query: search || brand || ticker || sector || activity || '' }, 'get_earnings_intelligence');
+                const earningsWithheld = await settleOrWithhold({ queryTypeCode: 'earnings_intelligence', apiKey, userId: resolveUserId(userId, uid), query: search || brand || ticker || sector || activity || '', billableUnitsOverride: hasNonEmptyToolPayload(data) ? 1 : 0 }, 'get_earnings_intelligence');
                 if (earningsWithheld) return earningsWithheld;
 
                 const results = data?.snapshot?.results || [];
@@ -7284,6 +7130,7 @@ export async function createServer(
                         queryTypeCode: 'earnings_divergence',
                         apiKey,
                         userId: resolveUserId(userId, uid),
+                        billableUnitsOverride: hasNonEmptyToolPayload(data) ? 1 : 0,
                         query: search || sector || industry || 'earnings divergence'
                     },
                     'get_earnings_divergence'
@@ -7464,7 +7311,8 @@ export async function createServer(
                 ]);
 
                 // ── Settlement ──
-                const withheld = await settleOrWithhold({ queryTypeCode, apiKey, userId: resolveUserId(userId, uid), query: ticker || tickers || sector || view || 'company earnings' }, 'get_company_earnings');
+                const companyEarningsUnits = hasNonEmptyToolPayload(data) ? (effectiveView === 'compare' ? 2 : 1) : 0;
+                const withheld = await settleOrWithhold({ queryTypeCode, apiKey, userId: resolveUserId(userId, uid), query: ticker || tickers || sector || view || 'company earnings', billableUnitsOverride: companyEarningsUnits }, 'get_company_earnings');
                 if (withheld) return withheld;
 
                 let responsePayload = data;
@@ -7574,7 +7422,7 @@ export async function createServer(
 
                 const data = await foddaRequest('GET', `/v1/earnings/validated-trends${qs ? '?' + qs : ''}`, apiKey, resolveUserId(userId, uid));
 
-                const withheld = await settleOrWithhold({ queryTypeCode: 'earnings_intelligence', apiKey, userId: resolveUserId(userId, uid), query: search || ticker || sector || 'validated_trends' }, 'get_validated_trends');
+                const withheld = await settleOrWithhold({ queryTypeCode: 'earnings_intelligence', apiKey, userId: resolveUserId(userId, uid), query: search || ticker || sector || 'validated_trends', billableUnitsOverride: hasNonEmptyToolPayload(data) ? 1 : 0 }, 'get_validated_trends');
                 if (withheld) return withheld;
 
                 return {

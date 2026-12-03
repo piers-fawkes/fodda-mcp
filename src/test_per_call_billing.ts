@@ -167,8 +167,8 @@ async function runTests() {
         await new Promise(r => setTimeout(r, 50));
 
         assert(meterCalls.length === 1, `Expected 1 meter call, got ${meterCalls.length}`);
-        // 5 API + 1 Amazon + 0 Census (error) + 1 Trends + 1 Wiki + 1 Earnings = 9
-        assert(meterCalls[0]?.body?.billable_units === 9, `Expected billable_units: 9 (5 API + Amazon 1 + Trends 1 + Wiki 1 + Earnings 1), got ${meterCalls[0]?.body?.billable_units}`);
+        // 4-Layer Brand Metering: API layers (capped at 3: Graph + Market + Earnings) + Supplemental (1) = 4
+        assert(meterCalls[0]?.body?.billable_units === 4, `Expected billable_units: 4 (3 API layers + 1 Supplemental layer), got ${meterCalls[0]?.body?.billable_units}`);
         assert(meterCalls[0]?.body?.type === 'brand_intelligence', `Expected type: brand_intelligence, got ${meterCalls[0]?.body?.type}`);
 
         // Verify headline calls were strictly brand-only (no co-occurring brands mixed in)
@@ -364,8 +364,8 @@ async function runTests() {
         assert(compareTrends.length === 1, 'Separate comparative Google Trends call made for BrandA,BrandB');
         assert(compareWiki.length === 1, 'Separate comparative Wikipedia call made for BrandA,BrandB');
 
-        // Total calls = 3 (API) + 2 (Amazon, Census) + 3 (Headline Trends, Wiki, Earnings) + 2 (Compare Trends, Compare Wiki) = 10
-        assert(meterCalls[0]?.body?.billable_units === 10, `Expected billable_units: 10 with compare_to and retail supplementals, got ${meterCalls[0]?.body?.billable_units}`);
+        // Total calls = 3 (API layers) + 1 (Supplemental layer) + 1 (Compare layer) = 5
+        assert(meterCalls[0]?.body?.billable_units === 5, `Expected billable_units: 5 with compare_to and 4-layer metering, got ${meterCalls[0]?.body?.billable_units}`);
     }
 
     // Test 7: API market_data with status: 'withheld' is respected and surfaced
