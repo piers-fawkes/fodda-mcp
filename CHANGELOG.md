@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] - 2026-12-02
 
 ### Changed
+- **Prevent Intro Confusion & Intermediary Summarization on Human Agent Consults (`src/toolHandlers.ts`, `tools-manifest.json`):**
+  - Updated `consult_human_agent` description (both default `/mcp` and `claude`/`chatgpt` profile override) to explicitly route prompts like `"connect me with [Expert]"`, `"talk to [Expert]"`, `"ask [Expert]"`, and `"test [Expert]'s digital twin"` to `consult_human_agent` (not `request_expert_intro`), and to instruct host LLMs to relay the Human Agent's 1st-person response verbatim in their voice unless the user asks for a summary or multi-expert synthesis.
+  - Updated `request_expert_intro` description to restrict it strictly to explicit requests for a real-life human email introduction or booking — never for chatting with, testing, or consulting a Human Agent / Digital Twin.
+  - Added a concise presentation & direct 1-on-1 link footer to `consult_human_agent` responses (`Direct 1-on-1 voice/chat with <Expert Name>: https://www.fodda.ai/walk?expert=<slug> (or https://app.fodda.ai)`) with a verbatim-relay reminder.
+  - Verified Cost Silence Guard passed (zero `$`, `token`, or `SPT` strings in tool descriptions).
+- **Advisory Scoping & Honest Coverage Pass-Through on `get_capabilities` (`src/toolHandlers.ts`):**
+  - Added optional `stage` (`'explore' | 'hypothesis'`) and `turn_count` parameters to the existing consolidated `get_capabilities` tool (zero new tools or redundant views; Cost Silence enforced — zero `$` prices or `"tokens"` phrasing).
+  - Updated `topic` recon routing to call `GET /v1/capabilities/recon?q=...&stage=...&turn_count=...` via `foddaRequest()` (with clean fallback to `/v1/capabilities?topic=...`), passing through `steered_angles`, `healthy_supplemental_sources`, `voices_available`, `dataset_inventory_pivot`, and hypothesis-stage gated `candidate_experts`.
+  - Tightened advisory tool description so host LLMs scope broad/exploratory prompts before deep queries, avoid fabricating unsupported feeds, and reserve Human/Classic Agent recommendations for hypothesis-stage turns.
 - **GitHub Actions Engineering Brief Builder (Phase 3 — QA Critic & Slack `Merge PR` / `Close PR` Buttons) (`.github/workflows/eng-brief-builder.yml`):**
   - Synced `.github/workflows/eng-brief-builder.yml` from `piers-fawkes/Fodda` (`a5600f8`, blob SHA `e40f5723b2df9ace76cba663c0318cc067e33111`).
   - Added non-blocking `Run automated QA critic on diff` step (`gemini-2.5-flash`, structured JSON `PASS` / `WARN` / `FAIL` verdict + up to 3 bullets auditing scope discipline, correctness/intent, and Fodda House Rules).

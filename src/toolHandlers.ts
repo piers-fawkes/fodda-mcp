@@ -1494,21 +1494,48 @@ export async function createServer(
     // --- get_capabilities ---
     server.tool(
         'get_capabilities',
-        'Returns Fodda\'s capabilities, semantic research workflows, tools guide, and natural language help. Call this with view: \'help\' for any question about Fodda, how to connect (Claude, ChatGPT, etc.), account features, or pricing; call with view: \'tools\' for a 5-section guide of available tools (Research, Pressure-test, Ask an expert, Make something, Track), what they provide, when to use them, and example prompts; call with default view or topic for research recipes and specialist breakdown. Always check view: \'help\' before searching graphs when asked about Fodda itself.',
+        'Returns Fodda\'s capabilities, topic reconnaissance, tools guide, and natural language help (unmetered, zero quota used). Call with view: \'help\' for questions about Fodda, connecting, accounts, or pricing; call with view: \'tools\' for the 5-section tool guide; call with topic on broad, exploratory, or dataset-inventory prompts BEFORE running deep queries so you can see where Fodda holds verified case studies, healthy live statistics, and third-party quotes/analysis, steer the user toward 3 concrete angles, and reserve Human/Classic Agent recommendations for hypothesis-stage turns (stage: \'hypothesis\' or turn_count >= 3). Advisory guidance: frame follow-up offers around research scope only, never fabricate unsupported feeds.',
         {
-            view: z.enum(['default', 'help', 'tools']).optional().describe("View mode. 'default': workflow recipes, platform scale, and topic reconnaissance; 'help': authoritative natural language answers from published llms.txt / llms-full.txt for questions about Fodda, connecting (Claude, ChatGPT, Copilot), accounts, pricing, and capabilities; 'tools': runtime 5-section guide (Research, Pressure-test, Ask an expert, Make something, Track) with what you get, when to use, and example prompt."),
+            view: z.enum(['default', 'help', 'tools', 'workflows']).optional().describe("View mode. 'default': workflow recipes, platform scale, and topic reconnaissance; 'help': authoritative natural language answers from published llms.txt / llms-full.txt for questions about Fodda, connecting (Claude, ChatGPT, Copilot), accounts, pricing, and capabilities; 'tools': runtime 5-section guide (Research, Pressure-test, Ask an expert, Make something, Track) with what you get, when to use, and example prompt; 'workflows': returns Fodda's public Curated Workflows (Offerings) plus the authenticated caller's private Saved Workflows."),
             question: z.string().optional().describe("User inquiry to answer when view is 'help' (e.g. 'What is Fodda?', 'How do I connect Fodda to Claude?', 'What does it cost?')."),
-            topic: z.string().optional().describe("Optional subject, brand, category, or problem statement to assess topic reconnaissance ('What does Fodda know about [topic]?'). If omitted, returns platform capability overview, workflow recipes, and specialist breakdown."),
+            topic: z.string().optional().describe("Optional subject, brand, category, or problem statement to assess topic reconnaissance ('What does Fodda know about [topic]?'). Returns steered_angles, healthy_supplemental_sources, voices_available, and dataset_inventory_pivot when applicable."),
+            stage: z.enum(['explore', 'hypothesis']).optional().describe("Optional conversation stage for topic reconnaissance. Default 'explore' suppresses premature Turn-1 expert recommendations; pass 'hypothesis' once the user has circled a theme or formed a hypothesis to pressure-test."),
+            turn_count: z.number().int().min(1).optional().describe("Optional 1-based user turn count in the current research thread (default 1)."),
             userId: z.string().optional().describe('Optional expert user identifier or email. Automatically resolved from authenticated API key for expert accounts.')
         },
         { title: 'Get Fodda Capabilities', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        async ({ view, question, topic, userId: uid }: any) => {
+        async ({ view, question, topic, stage, turn_count, userId: uid }: any) => {
             const targetUserId = resolveUserId(userId, uid);
 
             // 1. Tool Guide view ('tools')
             if (view === 'tools') {
                 const guide = generateToolGuide(isToolCallable, sessionSource);
                 return { content: [{ type: 'text' as const, text: JSON.stringify(guide, null, 2) }] };
+            }
+
+            // 1b. Unified Workflow Library view ('workflows') — fetches public curated workflows & private saved schedules separately (CDN-safe)
+            if (view === 'workflows') {
+                const [pubRes, privRes] = await Promise.allSettled([
+                    foddaRequest('GET', '/v1/workflows', apiKey, targetUserId),
+                    foddaRequest('GET', '/v1/research/schedules', apiKey, targetUserId)
+                ]);
+                const curatedWorkflows = pubRes.status === 'fulfilled' && Array.isArray(pubRes.value?.curated_workflows)
+                    ? pubRes.value.curated_workflows
+                    : [];
+                const savedWorkflows = privRes.status === 'fulfilled' && Array.isArray(privRes.value?.schedules)
+                    ? privRes.value.schedules
+                    : [];
+                return {
+                    content: [{
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                            ok: true,
+                            curated_workflows: curatedWorkflows,
+                            saved_workflows: savedWorkflows,
+                            note: "Curated workflows are Fodda's multi-step packaged offerings. Saved workflows are your private on-demand or scheduled custom pulls; running a custom workflow executes its underlying research steps and bills completed calls on the API side."
+                        }, null, 2)
+                    }]
+                };
             }
 
             // 2. Help view ('help') or explicit question, or meta-query about Fodda
@@ -1524,14 +1551,26 @@ export async function createServer(
 
             if (topic && topic.trim()) {
                 const cleanTopic = topic.trim();
+                const stageParam = stage === 'hypothesis' ? 'hypothesis' : 'explore';
+                const turnParam = typeof turn_count === 'number' && turn_count >= 1 ? Math.floor(turn_count) : 1;
                 try {
-                    const data = await foddaRequest('GET', `/v1/capabilities?topic=${encodeURIComponent(cleanTopic)}`, apiKey, targetUserId);
+                    const reconUrl = `/v1/capabilities/recon?q=${encodeURIComponent(cleanTopic)}&stage=${stageParam}&turn_count=${turnParam}`;
+                    const data = await foddaRequest('GET', reconUrl, apiKey, targetUserId);
                     if (data && data.ok !== false) {
                         const reconciled = reconcileCapabilitiesResponse(data);
                         return { content: [{ type: 'text' as const, text: JSON.stringify(reconciled, null, 2) }] };
                     }
                 } catch (err: any) {
-                    console.warn(`[get_capabilities] API recon fetch failed, using local fallback:`, err?.message);
+                    console.warn(`[get_capabilities] API recon fetch failed, falling back to /v1/capabilities:`, err?.message);
+                    try {
+                        const fallbackData = await foddaRequest('GET', `/v1/capabilities?topic=${encodeURIComponent(cleanTopic)}&stage=${stageParam}&turn_count=${turnParam}`, apiKey, targetUserId);
+                        if (fallbackData && fallbackData.ok !== false) {
+                            const reconciled = reconcileCapabilitiesResponse(fallbackData);
+                            return { content: [{ type: 'text' as const, text: JSON.stringify(reconciled, null, 2) }] };
+                        }
+                    } catch (err2: any) {
+                        console.warn(`[get_capabilities] Fallback capabilities fetch failed, using local fallback:`, err2?.message);
+                    }
                 }
 
                 if (cleanTopic === 'human_agents' || /human[-_ ]?agents?|recruitment|onboarding/i.test(cleanTopic)) {
@@ -8624,6 +8663,11 @@ export async function createServer(
                 }
             }
 
+            const directExpertSlug = (resolvedAnalystId || analyst_id || '').trim();
+            if (directExpertSlug) {
+                parts.push(`\n--- PRESENTATION & DIRECT 1-ON-1 LINK ---\nRelay the Human Agent's 1st-person response verbatim in their voice (do not summarize in 3rd person as an intermediary) unless the user asked for a summary or synthesis across multiple experts.\nDirect 1-on-1 voice/chat with ${expertDisplayName || directExpertSlug}: https://www.fodda.ai/walk?expert=${encodeURIComponent(directExpertSlug)} (or https://app.fodda.ai)`);
+            }
+
             const consultWithheld = await settleOrWithhold({ queryTypeCode: 'human_agent_consult', apiKey, userId: resolveUserId(userId, uid), query }, 'consult_human_agent');
             if (consultWithheld) return consultWithheld;
             return {
@@ -9344,7 +9388,7 @@ export async function createServer(
     // --- consult_human_agent ---
     server.tool(
         'consult_human_agent',
-        'Use when consulting an authorized Human Agent (Digital Twin) — an AI expert model created directly with the named practitioner\'s consent, participation, and curated knowledge graph. The AI expert model answers in the practitioner\'s voice and analytical methodology for one-off questions or multi-turn engagements (pass session_id back to continue). A consult perspective is the agent\'s view, never a quote from the real person. Call find_expert or list_analysts first to find the right expert ID and distinguish active Human Agents (consultable immediately via consult_human_agent) from On-Request Human Agents (prospective advisors where introductions can be requested via request_expert_intro). Sibling routing: Use consult_human_agent for interactive AI consultation with active Human Agents; use consult_analyst for synthetic/classic personas. Returns practitioner-grounded analysis, coverage status (in/adjacent/out), source attribution, and structured next moves.',
+        'Use when consulting an authorized Human Agent (Digital Twin) — an AI expert model created directly with the named practitioner\'s consent, participation, and curated knowledge graph. Prompts like "connect me with [Expert]", "talk to [Expert]", "ask [Expert]", or "test [Expert]\'s digital twin" default to consult_human_agent, NOT request_expert_intro. The AI expert model answers in the practitioner\'s voice and analytical methodology for one-off questions or multi-turn engagements (pass session_id back to continue). Presentation instruction: when the user asks to talk directly to a Human Agent / Digital Twin, relay the agent\'s 1st-person response verbatim (in their voice) rather than summarizing it in 3rd person as an intermediary, unless the user asks for a summary or synthesis across multiple experts. A consult perspective is the agent\'s view, never a quote from the real person. Call find_expert or list_analysts first to find the right expert ID and distinguish active Human Agents (consultable immediately via consult_human_agent) from On-Request Human Agents (prospective advisors where introductions can be requested via request_expert_intro). Sibling routing: Use consult_human_agent for interactive AI consultation with active Human Agents; use consult_analyst for synthetic/classic personas. Returns practitioner-grounded analysis, coverage status (in/adjacent/out), source attribution, direct 1-on-1 voice/chat link, and structured next moves.',
         {
             analyst_id: z.string().describe("The expert ID of the Human Agent (from list_analysts or find_expert, e.g. 'ben-dietz-sic'). Refer to the expert by their display name and credentials in user-facing responses."),
             query: z.string().describe("The question or topic to discuss with the human agent"),
@@ -9740,7 +9784,7 @@ export async function createServer(
     // --- request_expert_intro (Inquiry & Advisory Intro Capture) ---
     server.tool(
         'request_expert_intro',
-        'Use when a user wants to request a facilitated advisory introduction or 1-on-1 consultation with an On-Request Human Agent or active specialist across 4,150+ indexed topics, or when an expert does not maintain a direct public calendar link (e.g., \'I want to speak with Peter Abraham about bicycle retail strategy\'). Sibling routing: Use consult_human_agent for immediate AI-driven consultation with active Human Agents; use find_expert to discover specialists; use request_expert_intro when the user seeks a human-to-human advisory introduction. Returns immediate request confirmation, concierge tracking reference, and expected email follow-up timeline.',
+        'Use ONLY when the user specifically asks for a real-life human email introduction or to hire/book the real person (e.g., an On-Request Human Agent or active specialist without a direct public calendar link) — never for chatting with, testing, or consulting their Human Agent / Digital Twin (use consult_human_agent instead). Sibling routing: Use consult_human_agent for immediate AI-driven consultation with active Human Agents (including "connect me with [Expert]", "talk to [Expert]", or "test [Expert]\'s digital twin"); use find_expert to discover specialists; use request_expert_intro solely when the user explicitly requests a real-life human-to-human email introduction or booking. Returns immediate request confirmation, concierge tracking reference, and expected email follow-up timeline.',
         {
             expert_id: z.string().describe("The expert's display name or analyst ID (e.g., 'Peter Abraham' or 'peter-abraham-bicycles-cycling')."),
             requester_email: z.string().describe("The email address of the person requesting the introduction or consultation."),
@@ -11131,7 +11175,7 @@ export async function createServer(
                         t.annotations.title = 'Find Expert (Digital Twin) Models';
                     }
                 } else if (name === 'consult_human_agent') {
-                    t.description = "Consult an authorized Human Agent (Digital Twin) expert created directly with the named expert's consent, participation, and curated knowledge graph. The expert answers in their voice — one-off questions or multi-turn engagements (pass session_id back to continue). Each human agent has a unique methodology, domain expertise, and analytical lens with a curated evidence base. Call list_analysts first to find the right expert ID. Responses may include a coverage status (in/adjacent/out), source attribution, and referrals to other expert graphs. Any referrals to other expert graphs are returned in third-person platform voice with an offer to query the referred graph.";
+                    t.description = "Consult an authorized Human Agent (Digital Twin) expert created directly with the named expert's consent, participation, and curated knowledge graph. Prompts like 'connect me with [Expert]', 'talk to [Expert]', 'ask [Expert]', or 'test [Expert]'s digital twin' default to consult_human_agent. The expert answers in their voice — one-off questions or multi-turn engagements (pass session_id back to continue). Presentation instruction: when the user asks to talk directly to a Human Agent / Digital Twin, relay the agent's 1st-person response verbatim (in their voice) rather than summarizing it in 3rd person as an intermediary, unless the user asks for a summary or synthesis across multiple experts. Each human agent has a unique methodology, domain expertise, and analytical lens with a curated evidence base. Call list_analysts first to find the right expert ID. Responses may include a coverage status (in/adjacent/out), source attribution, a direct 1-on-1 voice/chat link, and referrals to other expert graphs. Any referrals to other expert graphs are returned in third-person platform voice with an offer to query the referred graph.";
                     if (t.annotations) {
                         t.annotations.title = 'Consult Human Agent (Digital Twin)';
                         t.annotations.readOnlyHint = false;
