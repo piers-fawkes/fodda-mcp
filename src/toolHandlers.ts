@@ -2911,7 +2911,20 @@ export async function createServer(
                     const enrichNow = Date.now(); // compute once for all rows
                     data.rows = data.rows.map((row: any) => {
                         const trimmed = { ...row };
-                        trimmed._use_this_graphId = row.graphId || targetGraphId;
+                        trimmed._use_this_graphId = row.graphId || row.graph_id || targetGraphId;
+                        if (!trimmed.graphId && trimmed._use_this_graphId) trimmed.graphId = trimmed._use_this_graphId;
+                        if (Array.isArray(trimmed.voices) && trimmed.voices.length > 1) {
+                            const seenVoices = new Set<string>();
+                            trimmed.voices = trimmed.voices.filter((v: any) => {
+                                const speaker = String(v?.speaker || v?.name || v?.attribution || '').toLowerCase().trim();
+                                const text = String(v?.quote || v?.text || v?.summary || v?.claim || '').toLowerCase().trim().slice(0, 80);
+                                const key = `${speaker}::${text}`;
+                                if (!speaker && !text) return true;
+                                if (seenVoices.has(key)) return false;
+                                seenVoices.add(key);
+                                return true;
+                            });
+                        }
                         if (!trimmed.node_id) trimmed.node_id = trimmed.trendId || trimmed.id || trimmed.nodeId || trimmed._id || trimmed.uuid || null;
                         if (!trimmed.title) trimmed.title = trimmed.trendName || trimmed.display || trimmed.name || null;
                         // P0 Item 3: Populate canonical summary from source fields (raw rows have no summary)
