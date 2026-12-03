@@ -36,6 +36,25 @@ export interface FrustrationDetails {
     score: number; // number of signals contributing
 }
 
+export interface TriageGateRecord {
+    toolName: string;
+    query: string;
+    gatedAt: number;
+    isInteractive: boolean;
+    clientSlug?: string;
+    sessionSource?: string;
+}
+
+export interface TriageBypassRecord {
+    toolName: string;
+    query: string;
+    gatedAt: number;
+    recalledAt: number;
+    elapsedMs: number;
+    clientSlug?: string;
+    sessionSource?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Slack posting — fire-and-forget frustration alerts
 // ---------------------------------------------------------------------------
@@ -503,8 +522,151 @@ export function createSessionTracker(options?: { zeroQueryRetention?: boolean })
         };
     }
 
+    // ── Brief Triage & Calibration state ──
+    const calibratedTopics: Array<{ topic: string; timestamp: number }> = [];
+    const triageGates: TriageGateRecord[] = [];
+    const triageBypasses: TriageBypassRecord[] = [];
+    const SAME_TURN_BYPASS_WINDOW_MS = 5000;
+
+    function getSearchCount(): number {
+        return sessionSearches.length;
+    }
+
+    function recordCapabilitiesRecon(topic: string): void {
+        const normalized = (topic || '').toLowerCase().trim();
+        if (!normalized) return;
+        calibratedTopics.push({ topic: normalized, timestamp: Date.now() });
+    }
+
+    function topicsMatch(a: string, b: string): boolean {
+        if (!a || !b) return false;
+        if (a === b || a.includes(b) || b.includes(a)) return true;
+        return overlapRatio(a, b) >= 0.4;
+    }
+
+    function hasCalibratedForTopic(query: string): boolean {
+        const normalized = (query || '').toLowerCase().trim();
+        if (!normalized) return false;
+        if (calibratedTopics.some(c => topicsMatch(c.topic, normalized))) return true;
+        if (sessionSearches.some(s => topicsMatch(s.query, normalized))) return true;
+        return false;
+    }
+
+    function recordTriageGate(
+        toolName: string,
+        query: string,
+        meta?: { isInteractive?: boolean | undefined; clientSlug?: string | undefined; sessionSource?: string | undefined; now?: number | undefined }
+    ): TriageGateRecord {
+        const gatedAt = meta?.now ?? Date.now();
+        const record: TriageGateRecord = {
+            toolName,
+            query: (query || '').toLowerCase().trim(),
+            gatedAt,
+            isInteractive: Boolean(meta?.isInteractive),
+            ...(meta?.clientSlug ? { clientSlug: meta.clientSlug } : {}),
+            ...(meta?.sessionSource ? { sessionSource: meta.sessionSource } : {}),
+        };
+        triageGates.push(record);
+
+        try {
+            console.log(JSON.stringify({
+                severity: 'INFO',
+                event: 'triage_gate_triggered',
+                message: `[TRIAGE_GATE] ${toolName} gated (0 calls billed)`,
+                tool_name: toolName,
+                query: zeroQueryRetention ? '[zero-retention contract]' : query,
+                is_interactive: record.isInteractive,
+                client_slug: record.clientSlug || null,
+                session_source: record.sessionSource || null,
+                gated_at: gatedAt,
+                timestamp: new Date(gatedAt).toISOString(),
+            }));
+        } catch {
+            // Safe fallback
+        }
+
+        return record;
+    }
+
+    function checkSameTurnBypass(
+        toolName: string,
+        query: string,
+        meta?: { isInteractive?: boolean | undefined; clientSlug?: string | undefined; sessionSource?: string | undefined; now?: number | undefined }
+    ): TriageBypassRecord | null {
+        if (!meta?.isInteractive) return null;
+        const recalledAt = meta?.now ?? Date.now();
+        // Find the most recent gate for this tool
+        let matchedGate: TriageGateRecord | undefined;
+        for (let i = triageGates.length - 1; i >= 0; i--) {
+            if (triageGates[i]?.toolName === toolName) {
+                matchedGate = triageGates[i];
+                break;
+            }
+        }
+        if (!matchedGate) return null;
+
+        const elapsedMs = recalledAt - matchedGate.gatedAt;
+        if (elapsedMs < 0 || elapsedMs >= SAME_TURN_BYPASS_WINDOW_MS) return null;
+
+        const bypass: TriageBypassRecord = {
+            toolName,
+            query: (query || '').toLowerCase().trim(),
+            gatedAt: matchedGate.gatedAt,
+            recalledAt,
+            elapsedMs,
+            ...(meta?.clientSlug ? { clientSlug: meta.clientSlug } : {}),
+            ...(meta?.sessionSource ? { sessionSource: meta.sessionSource } : {}),
+        };
+        triageBypasses.push(bypass);
+
+        try {
+            console.log(JSON.stringify({
+                severity: 'WARNING',
+                event: 'triage_gate_same_turn_bypass',
+                message: `[TRIAGE_GATE] Interactive client re-called ${toolName} within ${elapsedMs}ms of being gated`,
+                tool_name: toolName,
+                query: zeroQueryRetention ? '[zero-retention contract]' : query,
+                elapsed_ms: elapsedMs,
+                gated_at: matchedGate.gatedAt,
+                recalled_at: recalledAt,
+                client_slug: bypass.clientSlug || null,
+                session_source: bypass.sessionSource || null,
+                timestamp: new Date(recalledAt).toISOString(),
+            }));
+        } catch {
+            // Safe fallback
+        }
+
+        return bypass;
+    }
+
+    function getLastGatedAt(toolName?: string): number | null {
+        if (!triageGates.length) return null;
+        if (!toolName) return triageGates[triageGates.length - 1]!.gatedAt;
+        for (let i = triageGates.length - 1; i >= 0; i--) {
+            if (triageGates[i]?.toolName === toolName) {
+                return triageGates[i]!.gatedAt;
+            }
+        }
+        return null;
+    }
+
+    function getTriageTelemetry(): { gates: TriageGateRecord[]; bypasses: TriageBypassRecord[] } {
+        return {
+            gates: [...triageGates],
+            bypasses: [...triageBypasses],
+        };
+    }
+
     return {
         trackSearch,
+        getSearchCount,
+        recordCapabilitiesRecon,
+        hasCalibratedForTopic,
+        recordTriageGate,
+        checkSameTurnBypass,
+        getLastGatedAt,
+        getTriageTelemetry,
         detectFrustration,
         getRecentSearches,
         getFrustrationDetails,

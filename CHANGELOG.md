@@ -5,6 +5,32 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-03
+
+### Added
+- **Unified Turn-1 Parallel Refiner & Heavy-Deliverable Brief-Confirmation Gate (`src/toolHandlers.ts`, `src/sessionTracker.ts`, `src/test_triage_refiner_gate.ts`):**
+  - **Heavy Deliverables Upfront Gate (`deep_research_topic`, `get_intelligence_dossier`, `generate_comms_plan`, `request_deliverable`):**
+    - Added optional `brief_scope` string parameter (never required at top level; rejects gameable boolean/rubber-stamp strings like `"true"` / `"yes"`; zero gameable `triage_confirmed` boolean; Cost Silence enforced).
+    - On uncalibrated sessions without a concrete `brief_scope` (no prior `get_capabilities({ topic })` or search on the topic), calls `GET /v1/capabilities/recon?q=<query>&refine=true` (0 API calls billed, 2.5s fail-open timeout).
+    - When `is_underspecified === true`, blocks execution before job creation or billing (`calls_billed: 0`), records `gatedAt` in `sessionTracker`, logs `triage_gate_triggered`, and returns the unified `triage_status: "needs_confirmation"` packet with `proposed_brief`, 2 `alternatives`, `best_graphs`, and `missing_context_nudge`.
+    - Interactive human chat clients (`claude`, `chatgpt`, `copilot`, IDE chats) receive `requires_human_input: true` with a 3–4 line confirmation prompt; autonomous/headless callers (`hermes`, `openclaw`, `a2a`, `x402`, SPT, scripts) receive `requires_human_input: false` instructing immediate re-call with `brief_scope`.
+    - Added `triage_gate_same_turn_bypass` structured warning telemetry in `sessionTracker` when an interactive client re-calls a gated heavy deliverable within `< 5s`.
+  - **Fast Searches Non-Blocking Turn-1 Parallel Side-Process (`search_graph`, `get_domain_intelligence`):**
+    - On Turn 1 of a session only (`sessionTracker.getSearchCount() === 0`), fires `GET /v1/capabilities/recon?q=<query>&refine=true` in parallel alongside the search (0ms added latency when settled; fail-open if recon errors or exceeds search time).
+    - When `is_underspecified === true`, merges `proposed_brief` + up to 2 `alternatives` directly into the existing `next_moves.moves` array (no duplicate follow-up section); when a search returns 0 results, also surfaces `zero_result_recovery` at the top of the response payload.
+    - On Turns 2+ with healthy results, skips `refine=true` completely (still fires zero/thin-result recovery if results are empty/thin).
+    - Never gates `consult_human_agent`, `consult_analyst`, `brand_tracker`, `get_company_earnings`, or `find_expert`.
+
+**Verification:**
+- `npm run build`: 0 TypeScript errors, Cost Silence Guard passed (`tools-manifest.json` regenerated, 56 tools), `dist/` clean (0 test files).
+- `npx tsx src/test_triage_refiner_gate.ts`: all 11 test groups passed (interactive gating with 0 calls billed, sharp & `brief_scope` immediate execution, gameable boolean rejection, same-turn bypass telemetry, calibration via `get_capabilities`, all 4 heavy deliverables, autonomous `requires_human_input: false`, `search_graph` & `get_domain_intelligence` Turn-1 parallel `next_moves` merge, Turn-2 healthy skip, zero-result top recovery, fail-open on error/timeout, `consult_human_agent` never gated).
+- Regression suites `npx tsx src/test_bounded_meter_and_card_gate.ts` and `npx tsx src/test_session_next_moves_telemetry.ts` passed.
+- Deployed `fodda-mcp` revision `fodda-mcp-00764-lrm` to Cloud Run (`us-east4`); `/health` returned HTTP 200.
+- Live E2E against `https://mcp.fodda.ai/mcp` + `https://api.fodda.ai/v1/capabilities/recon?refine=true` (`v1.4`):
+  - `tools/list` confirmed optional `brief_scope` (not required, no `triage_confirmed`) on all 4 heavy deliverables.
+  - Fresh Claude session `deep_research_topic("small-format retail concepts")` → returned `triage_status: "needs_confirmation"`, `calls_billed: 0`, `requires_human_input: true`, domain-grounded `proposed_brief`, 2 `alternatives`, and `best_graphs_count: 2`.
+  - Fresh Claude session `search_graph("small-format retail concepts")` Turn 1 → returned 3 rows immediately with `next_moves.moves` IDs `['refined_brief', 'alt_1', 'alt_2', 'specialist']`; Turn 2 (`"autonomous store checkout"`) → returned 3 rows with standard `['thread', 'counter_thesis', 'specialist']` (skipped `refine=true`).
+
 ## [Unreleased] - 2026-12-02
 
 ### Changed

@@ -262,6 +262,226 @@ export function formatLiteData(data: any, targetGraphId?: string): any {
     return liteData;
 }
 
+// ---------------------------------------------------------------------------
+// Unified Turn-1 Parallel Refiner & Heavy-Deliverable Brief-Confirmation Gate
+// ---------------------------------------------------------------------------
+
+export interface ReconRefinerAlternative {
+    id: string;
+    label: string;
+    query: string;
+}
+
+export interface ReconRefinerGraph {
+    id: string;
+    name: string;
+    description?: string;
+}
+
+export interface ReconRefinerResult {
+    is_underspecified?: boolean;
+    proposed_brief?: string;
+    alternatives?: ReconRefinerAlternative[];
+    best_graphs?: ReconRefinerGraph[];
+    relevant_knowledge_graphs?: ReconRefinerGraph[];
+    missing_context_nudge?: string;
+}
+
+export const BRIEF_SCOPE_PARAM_DESCRIPTION =
+    'Optional confirmed research scope or angle (for example, a chosen proposed_brief, pivot alternative, or specific brand, category, or audience focus). Supply this when re-calling after a brief-confirmation triage check or when passing an already scoped brief.';
+
+const GAMEABLE_SCOPE_PATTERN = /^(true|false|yes|no|y|n|ok|okay|1|0|confirm|confirmed|skip|bypass|override|proceed|run|go)$/i;
+
+/**
+ * Validates that a caller supplied a concrete brief_scope phrase (not a gameable boolean/rubber-stamp).
+ */
+export function hasConcreteBriefScope(briefScope?: unknown): briefScope is string {
+    if (typeof briefScope !== 'string') return false;
+    const trimmed = briefScope.trim();
+    if (trimmed.length < 3) return false;
+    if (GAMEABLE_SCOPE_PATTERN.test(trimmed)) return false;
+    return true;
+}
+
+/**
+ * Classify whether a session originates from an interactive human chat client
+ * (Claude, ChatGPT, Copilot, interactive IDE chat) vs an autonomous/headless caller
+ * (Hermes, OpenClaw, A2A, x402, SPT, scripts).
+ */
+export function isInteractiveChatClient(
+    sessionSource?: string,
+    clientSlug?: string,
+    hasSptCtx: boolean = false
+): boolean {
+    if (hasSptCtx) return false;
+    const combined = `${sessionSource || ''} ${clientSlug || ''}`.toLowerCase();
+    if (/(hermes|openclaw|clawhub|a2a|x402|spt|script|headless|autonomous|agent-sdk|python|curl|bot|cron|worker|pipeline|mcp-internal-test)/i.test(combined)) {
+        return false;
+    }
+    if (/(claude|chatgpt|openai|copilot|cursor|windsurf|vscode|zed|librechat|cline|roo-code)/i.test(combined)) {
+        return true;
+    }
+    return false;
+}
+
+export function normalizeReconAlternatives(raw: any): ReconRefinerAlternative[] {
+    if (!Array.isArray(raw)) return [];
+    const out: ReconRefinerAlternative[] = [];
+    for (let i = 0; i < raw.length && out.length < 2; i++) {
+        const item = raw[i];
+        if (!item || typeof item !== 'object') continue;
+        const label = typeof item.label === 'string' ? item.label.trim() : '';
+        const query = typeof item.query === 'string' ? item.query.trim() : '';
+        if (!label || !query) continue;
+        const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `alt_${out.length + 1}`;
+        out.push({ id, label, query });
+    }
+    return out;
+}
+
+export function normalizeReconBestGraphs(recon: ReconRefinerResult | null | undefined): ReconRefinerGraph[] {
+    const raw = Array.isArray(recon?.best_graphs)
+        ? recon.best_graphs
+        : (Array.isArray(recon?.relevant_knowledge_graphs) ? recon.relevant_knowledge_graphs : []);
+    return raw
+        .filter((g: any) => g && typeof g === 'object' && (g.id || g.graph_id) && g.name)
+        .slice(0, 5)
+        .map((g: any) => ({
+            id: String(g.id || g.graph_id),
+            name: String(g.name),
+            ...(g.description ? { description: String(g.description) } : {}),
+        }));
+}
+
+export function buildHeavyDeliverableTriagePacket(opts: {
+    toolName: string;
+    query: string;
+    recon: ReconRefinerResult;
+    isInteractive: boolean;
+}) {
+    const proposedBrief = (typeof opts.recon.proposed_brief === 'string' && opts.recon.proposed_brief.trim())
+        ? opts.recon.proposed_brief.trim()
+        : opts.query;
+    const alternatives = normalizeReconAlternatives(opts.recon.alternatives);
+    const bestGraphs = normalizeReconBestGraphs(opts.recon);
+    const missingContextNudge = (typeof opts.recon.missing_context_nudge === 'string' && opts.recon.missing_context_nudge.trim())
+        ? opts.recon.missing_context_nudge.trim()
+        : 'Optional: mention a specific brand, category, or target audience to tailor this further.';
+
+    const alt1Label = alternatives[0]?.label || 'Alternative 1';
+    const alt2Label = alternatives[1]?.label || 'Alternative 2';
+
+    const instruction = opts.isInteractive
+        ? `Present this brief check cleanly in 3–4 lines before running the full report: "Before I run the full report, I think you're really looking for **${proposedBrief}** — should I run that, pivot to **${alt1Label}** or **${alt2Label}**, or add a specific brand/audience?" Wait for the user to respond, then re-call ${opts.toolName} with brief_scope set to their confirmed direction.`
+        : `Autonomous/headless caller detected (requires_human_input: false). Pick proposed_brief or one of the alternatives (or supply your own sharper query + brief_scope) and re-call ${opts.toolName} immediately.`;
+
+    return {
+        triage_status: 'needs_confirmation' as const,
+        tool: opts.toolName,
+        original_query: opts.query,
+        calls_billed: 0,
+        requires_human_input: opts.isInteractive,
+        proposed_brief: proposedBrief,
+        alternatives,
+        best_graphs: bestGraphs,
+        missing_context_nudge: missingContextNudge,
+        instruction,
+    };
+}
+
+/**
+ * Merge Turn-1 / zero-result recon pivots directly into the existing `next_moves` array
+ * (without creating a duplicate follow-up section). When `isZeroResults` is true, also
+ * surface `zero_result_recovery` at the top of the payload.
+ */
+export function mergeReconPivotsIntoNextMoves(
+    data: any,
+    recon: ReconRefinerResult | null | undefined,
+    toolName: 'search_graph' | 'get_domain_intelligence',
+    isZeroResults: boolean
+): any {
+    if (!data || typeof data !== 'object') return data;
+    if (!recon || recon.is_underspecified !== true) return data;
+
+    const proposedBrief = typeof recon.proposed_brief === 'string' ? recon.proposed_brief.trim() : '';
+    const alternatives = normalizeReconAlternatives(recon.alternatives);
+    if (!proposedBrief && alternatives.length === 0) return data;
+
+    const pivotMoves: Array<{
+        id: string;
+        label: string;
+        why: string;
+        prompt: string;
+        tool: string;
+        available: boolean;
+    }> = [];
+
+    if (proposedBrief) {
+        const shortLabel = proposedBrief.length > 72 ? `${proposedBrief.slice(0, 69).trim()}...` : proposedBrief;
+        pivotMoves.push({
+            id: 'refined_brief',
+            label: `Sharper focus: ${shortLabel}`,
+            why: proposedBrief,
+            prompt: proposedBrief,
+            tool: toolName,
+            available: true,
+        });
+    }
+
+    for (const alt of alternatives) {
+        pivotMoves.push({
+            id: alt.id,
+            label: alt.label,
+            why: alt.query,
+            prompt: alt.query,
+            tool: toolName,
+            available: true,
+        });
+    }
+
+    const existingNextMoves = (data.next_moves && typeof data.next_moves === 'object')
+        ? { ...data.next_moves }
+        : {
+            presentation: 'user_facing' as const,
+            heading: 'Next moves',
+            moves: [],
+            scope_prompt: true,
+        };
+
+    const existingMoves: any[] = Array.isArray(existingNextMoves.moves) ? existingNextMoves.moves : [];
+    const seenPrompts = new Set(pivotMoves.map(m => m.prompt.toLowerCase()));
+    const seenIds = new Set(pivotMoves.map(m => m.id));
+
+    // Preserve specialist or non-redundant existing moves after the sharper pivots (max 4 total)
+    const retainedExisting = existingMoves.filter(m => {
+        if (!m || typeof m !== 'object') return false;
+        const p = String(m.prompt || '').toLowerCase();
+        if (seenIds.has(m.id) || (p && seenPrompts.has(p))) return false;
+        return m.id === 'specialist' || m.id === 'find_specialist' || m.id === 'competitor_compare';
+    });
+
+    existingNextMoves.moves = [...pivotMoves, ...retainedExisting].slice(0, 4);
+    if (recon.missing_context_nudge && !existingNextMoves.scope) {
+        existingNextMoves.scope = recon.missing_context_nudge;
+    }
+
+    const updatedData = { ...data, next_moves: existingNextMoves };
+
+    if (isZeroResults) {
+        return {
+            zero_result_recovery: {
+                ...(proposedBrief ? { proposed_brief: proposedBrief } : {}),
+                alternatives,
+                ...(recon.missing_context_nudge ? { missing_context_nudge: recon.missing_context_nudge } : {}),
+                guidance: 'No direct matches were returned for this broad query. Try the sharpened proposed_brief or one of the domain-grounded alternatives below.',
+            },
+            ...updatedData,
+        };
+    }
+
+    return updatedData;
+}
+
 /**
  * Append a low-credit warning to the response data if API calls are running low.
  * Utilizes new dynamic Stripe links and upsell data provided by the Fodda API.
@@ -795,6 +1015,131 @@ export async function createServer(
     );
     const sessionTracker = createSessionTracker({ zeroQueryRetention: isZeroRetention });
 
+    // ── Unified Brief Refiner helpers (0 calls billed, fail-open) ──
+    const isInteractiveClient = isInteractiveChatClient(sessionSource, clientSlug, Boolean(sptCtx));
+
+    const fetchReconRefiner = async (
+        queryText: string,
+        uid?: string,
+        timeoutMs: number = 2500
+    ): Promise<ReconRefinerResult | null> => {
+        const cleanQ = (queryText || '').trim();
+        if (!cleanQ) return null;
+        let timer: NodeJS.Timeout | undefined;
+        try {
+            const reconPath = `/v1/capabilities/recon?q=${encodeURIComponent(cleanQ)}&refine=true`;
+            const res = await Promise.race([
+                foddaRequest('GET', reconPath, apiKey, resolveUserId(userId, uid)),
+                new Promise<null>((resolve) => {
+                    timer = setTimeout(() => resolve(null), timeoutMs);
+                }),
+            ]);
+            if (timer) clearTimeout(timer);
+            if (!res || res.ok === false || typeof res !== 'object') return null;
+            return res as ReconRefinerResult;
+        } catch (err: any) {
+            if (timer) clearTimeout(timer);
+            console.warn(`[triage-refiner] Recon refiner failed (fail-open):`, err?.message);
+            return null;
+        }
+    };
+
+    const checkHeavyDeliverableTriageGate = async (opts: {
+        toolName: 'deep_research_topic' | 'get_intelligence_dossier' | 'generate_comms_plan' | 'request_deliverable';
+        query: string;
+        briefScope?: string | undefined;
+        uid?: string | undefined;
+        includeStructuredContent?: boolean | undefined;
+    }): Promise<any | null> => {
+        const cleanQ = (opts.query || '').trim();
+        if (!cleanQ) return null;
+
+        // Bypass check: if caller supplied a concrete brief_scope OR session already calibrated on this topic, proceed immediately.
+        if (hasConcreteBriefScope(opts.briefScope) || sessionTracker.hasCalibratedForTopic(cleanQ)) {
+            sessionTracker.checkSameTurnBypass(opts.toolName, cleanQ, {
+                isInteractive: isInteractiveClient,
+                clientSlug,
+                sessionSource,
+            });
+            return null;
+        }
+
+        const recon = await fetchReconRefiner(cleanQ, opts.uid, 2500);
+        if (!recon || recon.is_underspecified !== true) {
+            // Sharp brief (or fail-open on recon error/timeout): proceed immediately, still log same-turn bypass if applicable
+            sessionTracker.checkSameTurnBypass(opts.toolName, cleanQ, {
+                isInteractive: isInteractiveClient,
+                clientSlug,
+                sessionSource,
+            });
+            return null;
+        }
+
+        // Underspecified heavy deliverable on uncalibrated session → gate upfront (0 calls billed)
+        sessionTracker.recordTriageGate(opts.toolName, cleanQ, {
+            isInteractive: isInteractiveClient,
+            clientSlug,
+            sessionSource,
+        });
+
+        const packet = buildHeavyDeliverableTriagePacket({
+            toolName: opts.toolName,
+            query: cleanQ,
+            recon,
+            isInteractive: isInteractiveClient,
+        });
+
+        return {
+            ...packet,
+            ...(opts.includeStructuredContent ? { structuredContent: packet } : {}),
+            content: [{ type: 'text' as const, text: JSON.stringify(packet, null, 2) }],
+        };
+    };
+
+    const startTurn1ParallelRecon = (queryText: string, uid?: string) => {
+        const isTurn1 = sessionTracker.getSearchCount() === 0;
+        if (!isTurn1) {
+            return {
+                isTurn1: false,
+                getSettledOrRescue: async (isZeroOrThin: boolean): Promise<ReconRefinerResult | null> => {
+                    if (!isZeroOrThin) return null;
+                    return fetchReconRefiner(queryText, uid, 1800);
+                },
+            };
+        }
+
+        // Turn 1: fire refine=true in parallel with the search call (0ms added latency when recon settles first)
+        let settled = false;
+        let settledValue: ReconRefinerResult | null = null;
+        const reconPromise = fetchReconRefiner(queryText, uid, 2500).then((val) => {
+            settled = true;
+            settledValue = val;
+            return val;
+        }).catch(() => {
+            settled = true;
+            settledValue = null;
+            return null;
+        });
+
+        return {
+            isTurn1: true,
+            getSettledOrRescue: async (isZeroOrThin: boolean): Promise<ReconRefinerResult | null> => {
+                if (settled) return settledValue;
+                // Fail-open quickly if recon exceeds search time on healthy results; allow bounded rescue wait on 0/thin results
+                const waitMs = isZeroOrThin ? 1800 : 50;
+                let waitTimer: NodeJS.Timeout | undefined;
+                const raced = await Promise.race([
+                    reconPromise,
+                    new Promise<null>((resolve) => {
+                        waitTimer = setTimeout(() => resolve(null), waitMs);
+                    }),
+                ]);
+                if (waitTimer) clearTimeout(waitTimer);
+                return raced;
+            },
+        };
+    };
+
     const getKnownBrand = (): string | undefined => {
         if (accountProfile?.companyName && accountProfile.companyName.trim()) {
             return accountProfile.companyName.trim();
@@ -899,6 +1244,7 @@ export async function createServer(
     }, {
         instructions: buildSystemPrompt(accountProfile, skillPromptMeta, entryId, sessionSource, allowedTools),
     });
+    (server as any)._sessionTracker = sessionTracker;
 
     // Automatically instrument and time every MCP tool handler execution
     const originalServerTool = server.tool.bind(server);
@@ -1551,6 +1897,7 @@ export async function createServer(
 
             if (topic && topic.trim()) {
                 const cleanTopic = topic.trim();
+                sessionTracker.recordCapabilitiesRecon(cleanTopic);
                 const stageParam = stage === 'hypothesis' ? 'hypothesis' : 'explore';
                 const turnParam = typeof turn_count === 'number' && turn_count >= 1 ? Math.floor(turn_count) : 1;
                 try {
@@ -2381,6 +2728,9 @@ export async function createServer(
                     sessionId: (sessionTracker as any).sessionId || resolveUserId(userId, uid),
                 });
 
+                // Turn-1 parallel brief refiner (0ms added latency; skipped on Turn 2+ unless 0/thin results)
+                const turn1Recon = startTurn1ParallelRecon(query, uid);
+
                 // ── Explicit graph scope (`graphs` array): strict, no fallback routing ──
                 const explicitScope = Array.isArray(graphs) && graphs.length > 0
                     ? [...new Set(graphs.map(g => String(g).trim()).filter(Boolean))]
@@ -3037,6 +3387,14 @@ export async function createServer(
                         if (covTimer) clearTimeout(covTimer);
                         console.error(`[search_graph] addCoverageAnnotation failed: ${covErr.message}`);
                     }
+                }
+
+                // Merge Turn-1 parallel refiner pivots (or 0/thin-result recovery) directly into next_moves
+                const searchRowCount = Array.isArray(data?.rows) ? data.rows.length : 0;
+                const searchZeroOrThin = searchRowCount === 0 || data?.coverage?.status === 'empty' || data?.coverage?.status === 'thin';
+                const reconRefinerResult = await turn1Recon.getSettledOrRescue(searchZeroOrThin);
+                if (reconRefinerResult) {
+                    data = mergeReconPivotsIntoNextMoves(data, reconRefinerResult, 'search_graph', searchRowCount === 0);
                 }
 
                 coreData = data;
@@ -4877,12 +5235,18 @@ export async function createServer(
                     sessionId: (sessionTracker as any).sessionId || resolveUserId(userId, uid),
                 });
 
+                // Turn-1 parallel brief refiner (0ms added latency; skipped on Turn 2+ unless 0/thin results)
+                const turn1Recon = startTurn1ParallelRecon(query, uid);
+
                 const data = await foddaRequest('POST', '/v1/search/domain', apiKey, resolveUserId(userId, uid), body);
+                const rawDomainCount = Array.isArray(data?.rows) ? data.rows.length : (Array.isArray(data?.trends) ? data.trends.length : 0);
+                sessionTracker.trackSearch(query, 'domain', rawDomainCount);
+
                 const domainWithheld = await settleOrWithhold({ queryTypeCode: 'domain_intelligence', apiKey, userId: resolveUserId(userId, uid), query }, 'get_domain_intelligence');
                 if (domainWithheld) return domainWithheld;
 
                 const searchedGraphs = getLiveGraphs().filter(g => g.graph_type === 'domain');
-                const annotatedData = await addCoverageAnnotation(data, query, searchedGraphs, limit, false, getGraphs(), {
+                let annotatedData = await addCoverageAnnotation(data, query, searchedGraphs, limit, false, getGraphs(), {
                     total: data?.total,
                     onTopicTotal: data?.on_topic_total,
                     include_evidence: include_evidence !== false,
@@ -4894,12 +5258,21 @@ export async function createServer(
                     sessionTracker,
                     suggestPromise,
                 });
+
+                // Merge Turn-1 parallel refiner pivots (or 0/thin-result recovery) directly into next_moves
+                const domainRowCount = Array.isArray(annotatedData?.rows) ? annotatedData.rows.length : 0;
+                const domainZeroOrThin = domainRowCount === 0 || annotatedData?.coverage?.status === 'empty' || annotatedData?.coverage?.status === 'thin';
+                const domainReconResult = await turn1Recon.getSettledOrRescue(domainZeroOrThin);
+                if (domainReconResult) {
+                    annotatedData = mergeReconPivotsIntoNextMoves(annotatedData, domainReconResult, 'get_domain_intelligence', domainRowCount === 0);
+                }
+
                 sessionTracker.postGapToSlack(resolveUserId(userId, uid), 'get_domain_intelligence', query, annotatedData?.coverage);
                 logQueryResult(query, 'domain_intelligence', annotatedData?.coverage, searchedGraphs, annotatedData?.next_moves);
                 if (annotatedData?.coverage?.status === 'error' || annotatedData?.error) {
                     return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify(annotatedData, null, 2) }] };
                 }
-                return { content: [{ type: 'text' as const, text: JSON.stringify(annotatedData, null, 2) }] };
+                return { next_moves: annotatedData?.next_moves, content: [{ type: 'text' as const, text: JSON.stringify(annotatedData, null, 2) }] };
             } catch (err: any) {
                 const trialResult = await handleTrialCreditExhaustion(err, apiKey, userId, sessionSource);
                 if (trialResult) return trialResult;
@@ -5887,6 +6260,7 @@ export async function createServer(
             tickers: z.array(z.string()).optional().describe("Optional public company stock tickers to cross-reference in earnings call Q&A disclosures (e.g. ['NKE', 'DECK'])."),
             editorial_mode: z.enum(['blueprint', 'full', 'none']).optional().describe("Output detail mode: 'blueprint' (default) returns structured research sections and source citations; 'full' returns synthesized executive briefing prose; 'none' returns structured source records only."),
             include_editorial: z.boolean().optional().describe("If true, includes structured executive briefing sections alongside source citations."),
+            brief_scope: z.string().optional().describe(BRIEF_SCOPE_PARAM_DESCRIPTION),
         }
         : {
             topic: z.string().describe("The commercial topic, category dynamic, or business question to investigate."),
@@ -5897,6 +6271,7 @@ export async function createServer(
             publication_name: z.string().optional().describe("Optional briefing title or header label for the dossier."),
             editorial_style: z.enum(['market_briefing', 'industry_newsletter', 'executive_memo', 'psfk_weekly', 'retail_innovation_week']).optional().default('market_briefing').describe("Analytical framing: 'market_briefing' for strategic cross-category analysis, 'industry_newsletter' for category and brand trends, or 'executive_memo' for concise decision-maker briefings."),
             publication_style: z.enum(['psfk_weekly', 'retail_innovation_week']).optional().describe("Alias for editorial_style."),
+            brief_scope: z.string().optional().describe(BRIEF_SCOPE_PARAM_DESCRIPTION),
             userId: z.string().optional().describe('Optional user identifier for session scoping.'),
         };
 
@@ -5905,8 +6280,17 @@ export async function createServer(
         'Use when retrieving a multi-source market or category research dossier that cross-references corporate earnings disclosures (SEC filings and analyst Q&A), published research reports, live public macroeconomic feeds (FRED, BLS, US Census), curated category trends, and expert frameworks in a single read-only lookup (e.g. \'Analyze autonomous checkout strategies\', \'What are the specialty beverage trends in US retail\'). Read-only retrieval; does not publish or modify external content. Sibling routing: Use get_intelligence_dossier for immediate multi-source research retrieval across layers; use search_graph for individual trend queries; use search_statistics for numerical data points; use get_earnings_intelligence for earnings disclosures; use deep_research_topic for asynchronous multi-pass research.',
         dossierInputSchema as any,
         { title: 'Get Intelligence Dossier', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-        async ({ topic, sector, tickers, include_editorial, editorial_mode, editorial_style, publication_style, publication_name, userId: uid }: any) => {
+        async ({ topic, sector, tickers, include_editorial, editorial_mode, editorial_style, publication_style, publication_name, brief_scope, userId: uid }: any) => {
             try {
+                // Upfront brief-confirmation gate (0 calls billed when underspecified & uncalibrated)
+                const gated = await checkHeavyDeliverableTriageGate({
+                    toolName: 'get_intelligence_dossier',
+                    query: topic,
+                    briefScope: brief_scope,
+                    uid,
+                });
+                if (gated) return gated;
+
                 logUserQuery(topic, 'intelligence_dossier');
 
                 const guard = sptGuard('intelligence_dossier');
@@ -5931,6 +6315,7 @@ export async function createServer(
                     topic,
                     ...(sector ? { sector } : {}),
                     ...(Array.isArray(tickers) && tickers.length > 0 ? { tickers } : {}),
+                    ...(hasConcreteBriefScope(brief_scope) ? { brief_scope: brief_scope.trim() } : {}),
                     ...(include_editorial !== undefined
                         ? { include_editorial: resolvedEditorialMode === 'blueprint' ? false : include_editorial }
                         : (resolvedEditorialMode === 'full' ? { include_editorial: true } : {})),
@@ -6162,6 +6547,7 @@ export async function createServer(
             brand: z.string().optional().describe("Target brand name (e.g. 'Marriott Hotels', 'Airbnb', 'On Running'). Strongly recommended: specifying an exact brand anchors first-party loyalty, relevant retail media networks (e.g. Marriott Media Network, Walmart Connect), and strict competitor exclusion. Omit or set to '' for a brand-agnostic category plan."),
             budget_tier: z.enum(['emerging', 'growth', 'scale']).optional().default('growth').describe("Budget investment scale: 'emerging' (lean test-and-learn, grassroots creators, local stunts), 'growth' (standard: balanced cross-channel mix of creators, specialist audio, and targeted commerce), or 'scale' (full-funnel omnichannel saturation, marquee sports/streaming broadcast sponsorships, multi-market flagships). Defaults to 'growth'."),
             markets: z.array(z.string()).optional().describe("Focus geographic pilot launch markets or cities (e.g. ['New York', 'London', 'Tokyo']). Localizes cultural hubs, salons, run clubs, and creator alignments."),
+            brief_scope: z.string().optional().describe(BRIEF_SCOPE_PARAM_DESCRIPTION),
             userId: z.string().optional().describe('Optional user identifier.')
         },
         {
@@ -6199,7 +6585,7 @@ export async function createServer(
                 formatted_markdown: z.string().optional().describe('Complete formatted deliverable in Markdown (KaTeX math-safe)')
             }
         } as any,
-        async ({ query, view, domain, brand, budget_tier, markets, userId: uid }) => {
+        async ({ query, view, domain, brand, budget_tier, markets, brief_scope, userId: uid }) => {
             try {
                 const callFoddaAPI = foddaRequest;
                 const resolvedView = view || 'full_plan';
@@ -6294,6 +6680,18 @@ export async function createServer(
                 }
 
                 const planQuery = effectiveQuery || brand || 'Brand Connections Strategy';
+                const gateQuery = [brand, effectiveQuery].filter(Boolean).join(' ').trim() || planQuery;
+
+                // Upfront brief-confirmation gate (0 calls billed when underspecified & uncalibrated)
+                const gated = await checkHeavyDeliverableTriageGate({
+                    toolName: 'generate_comms_plan',
+                    query: gateQuery,
+                    briefScope: brief_scope,
+                    uid,
+                    includeStructuredContent: true,
+                });
+                if (gated) return gated;
+
                 logUserQuery(planQuery, resolvedView === 'core_plan' ? 'comms_plan_core' : 'comms_plan');
 
                 const initialQueryType = resolvedView === 'core_plan' ? 'planning_light' : 'planning';
@@ -6305,7 +6703,8 @@ export async function createServer(
                     view: resolvedView === 'core_plan' ? 'core_plan' : (resolvedView === 'diagnostic' ? 'diagnostic' : 'full_plan'),
                     ...(brand ? { brand } : {}),
                     ...(budget_tier ? { budget_tier } : {}),
-                    ...(Array.isArray(markets) && markets.length > 0 ? { markets } : {})
+                    ...(Array.isArray(markets) && markets.length > 0 ? { markets } : {}),
+                    ...(hasConcreteBriefScope(brief_scope) ? { brief_scope: brief_scope.trim() } : {})
                 };
 
                 const data = await callFoddaAPI('POST', '/v1/planning/comms-plan', apiKey, resolveUserId(userId, uid), body);
@@ -7887,14 +8286,30 @@ export async function createServer(
             graphId: z.string().optional().describe('Optional specific graph ID to limit the research to'),
             mode: z.enum(['light', 'heavy']).optional().describe('Research mode: "light" for faster research, "heavy" for comprehensive deep dive. Defaults to "light".'),
             depth: z.enum(['light', 'heavy']).optional().describe('Research depth: "light" for faster research, "heavy" for comprehensive deep dive. Defaults to "light".'),
+            brief_scope: z.string().optional().describe(BRIEF_SCOPE_PARAM_DESCRIPTION),
             userId: z.string().optional().describe('Optional expert user identifier or email. Automatically resolved from authenticated API key for expert accounts.')
         },
         { title: 'Deep Research Topic', readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-        async ({ query, sub_themes, graphId, mode, depth, userId: uid }) => {
+        async ({ query, sub_themes, graphId, mode, depth, brief_scope, userId: uid }) => {
+            // Upfront brief-confirmation gate (0 calls billed, no job started when underspecified & uncalibrated)
+            const gated = await checkHeavyDeliverableTriageGate({
+                toolName: 'deep_research_topic',
+                query,
+                briefScope: brief_scope,
+                uid,
+            });
+            if (gated) return gated;
+
             const resolvedUserId = resolveUserId(userId, uid);
             const effectiveDepth = mode || depth || 'light';
             const isHeavy = effectiveDepth === 'heavy';
             const queryTypeCode = isHeavy ? 'deep_research_heavy' : 'deep_research_light';
+
+            const effectiveSubThemes: string[] | undefined = hasConcreteBriefScope(brief_scope)
+                ? (Array.isArray(sub_themes) && sub_themes.length > 0
+                    ? (sub_themes.some(t => t.toLowerCase().includes(brief_scope.trim().toLowerCase())) ? sub_themes : [brief_scope.trim(), ...sub_themes])
+                    : [brief_scope.trim()])
+                : sub_themes;
 
             // ── SPT pre-run coverage: refuse before kicking off the (long, expensive) job ──
             const researchGuard = sptGuard(queryTypeCode);
@@ -7925,7 +8340,7 @@ export async function createServer(
                     try {
                         const result = await runDeepResearch({
                             query,
-                            subThemes: sub_themes,
+                            subThemes: effectiveSubThemes,
                             apiKey,
                             userId: resolvedUserId,
                             depth: effectiveDepth,
@@ -7989,8 +8404,8 @@ export async function createServer(
                     })),
                 ];
 
-                const subThemesPreview = (sub_themes && sub_themes.length > 0)
-                    ? sub_themes
+                const subThemesPreview = (effectiveSubThemes && effectiveSubThemes.length > 0)
+                    ? effectiveSubThemes
                     : fallbackSubThemes(routingTopic, isHeavy);
 
                 return {
@@ -9890,13 +10305,27 @@ export async function createServer(
             analyst_id: z.string().describe("The internal analyst ID producing the deliverable (from list_analysts). This is an internal identifier; the expert's display name is in the response."),
             offering_key: z.string().describe("The offering to commission (e.g., 'marketing_plan'). See the `offerings` array on each analyst from list_analysts."),
             brief: z.string().describe("2–5 sentences: audience, goal, constraints. Agents imitate the example in the tool description — be concrete."),
+            brief_scope: z.string().optional().describe(BRIEF_SCOPE_PARAM_DESCRIPTION),
             attachments: z.array(z.object({ content: z.string() })).optional().describe("Optional supporting text files mounted into the analyst's workspace (max 5)."),
             userId: z.string().optional().describe('Optional expert user identifier or email. Automatically resolved from authenticated API key for expert accounts.')
         },
         { title: 'Request Analyst Deliverable', readOnlyHint: false, consequentialHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false } as any,
-        async ({ analyst_id, offering_key, brief, attachments, userId: uid }) => {
+        async ({ analyst_id, offering_key, brief, brief_scope, attachments, userId: uid }) => {
             try {
-                logUserQuery(brief, 'skill_deliverable');
+                // Upfront brief-confirmation gate (0 calls billed when underspecified & uncalibrated)
+                const gated = await checkHeavyDeliverableTriageGate({
+                    toolName: 'request_deliverable',
+                    query: brief,
+                    briefScope: brief_scope,
+                    uid,
+                });
+                if (gated) return gated;
+
+                const effectiveBrief = (hasConcreteBriefScope(brief_scope) && !brief.toLowerCase().includes(brief_scope.trim().toLowerCase()))
+                    ? `${brief.trim()}\n\nConfirmed Scope: ${brief_scope.trim()}`
+                    : brief;
+
+                logUserQuery(effectiveBrief, 'skill_deliverable');
 
                 // Billing is server-side in POST /deliver (the offering's published
                 // price is charged up-front there — authoritative, and the meter
@@ -9907,7 +10336,7 @@ export async function createServer(
                     `/v1/human-agents/${encodeURIComponent(analyst_id)}/deliver`,
                     apiKey,
                     resolveUserId(userId, uid),
-                    { offering_key, brief, attachments },
+                    { offering_key, brief: effectiveBrief, attachments },
                 );
 
                 const lines = [
