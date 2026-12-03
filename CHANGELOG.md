@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - 2026-12-03
 
+### Changed
+- **De-emphasize Legacy "Trend" Framing, Default Multi-Graph Routing & Empty-Coverage Hygiene on `search_graph` (`src/toolHandlers.ts`, `src/coverageRelevance.ts`, `tools-manifest.json`, `src/test_search_graph_timeout_mitigation.ts`):**
+  - Rewrote `search_graph` tool description to frame it as cross-graph semantic research across 100+ domain libraries, industry reports, expert/analyst graphs, and macro feeds (instead of legacy "broad trend discovery"), moved `query` first in the schema, removed the long list of example `graphId` values that nudged models to over-scope to a single graph, and added a presentation rule against opening with exact-title mismatch disclaimers or declaring gaps after a single-graph pass.
+  - Hardened multi-graph fan-out in `search_graph` with per-graph bounded timeouts (`PER_GRAPH_TIMEOUT_MS`) inside `Promise.allSettled` so one slow/hanging graph never zeroes out results from fast sibling graphs.
+  - Populated `graphs_searched` from actual routed `graphsToSearch` in `search_graph` fan-out so `coverage.graphs_searched` and `layers_searched` accurately report what was searched even when 0 rows match.
+  - Suppressed forced fallback expert recommendations in `next_moves` when coverage status is `'empty'` (0 rows), preventing low-confidence token collisions on a miss.
+- **Migrated Remaining Deprecated `gemini-2.0-flash` References (`src/editorialFill.ts`, `src/reportBriefing.ts`, `src/deepResearch.ts`):**
+  - Updated `editorialFill.ts` (`callGemini`, `fillAnalysis`, etc.) and `reportBriefing.ts` from deprecated `gemini-2.0-flash` (which was returning HTTP 404 from Google AI Studio) to `gemini-3.8-flash`, and `deepResearch.ts` `generateSubThemes` to `gemini-3.5-flash-lite`.
+
 ### Added
 - **Unified Turn-1 Parallel Refiner & Heavy-Deliverable Brief-Confirmation Gate (`src/toolHandlers.ts`, `src/sessionTracker.ts`, `src/test_triage_refiner_gate.ts`):**
   - **Heavy Deliverables Upfront Gate (`deep_research_topic`, `get_intelligence_dossier`, `generate_comms_plan`, `request_deliverable`):**

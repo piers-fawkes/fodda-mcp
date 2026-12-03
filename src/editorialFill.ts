@@ -25,7 +25,7 @@ const genAI = process.env.GOOGLE_AI_API_KEY
 
 const GEMINI_TIMEOUT_MS = 5000; // 5s hard timeout to prevent widget-render hangs
 
-export async function callGemini(prompt: string, modelName: string = 'gemini-2.0-flash', maxTokens: number = 2048): Promise<GeminiResponse> {
+export async function callGemini(prompt: string, modelName: string = 'gemini-3.8-flash', maxTokens: number = 2048): Promise<GeminiResponse> {
     if (!genAI) {
         return { text: '', error: 'GOOGLE_AI_API_KEY environment variable is not set.' };
     }
@@ -88,7 +88,7 @@ compliance: RFC-2119
 - Do NOT wrap the response in quotation marks.`;
 
     try {
-        const result = await callGemini(prompt, 'gemini-2.0-flash', 256);
+        const result = await callGemini(prompt, 'gemini-3.8-flash', 256);
         if (result.text && result.text.length > 10) {
             let text = result.text;
             // Unwrap JSON — callGemini uses responseMimeType: 'application/json'
@@ -143,7 +143,7 @@ ${compList ? `- input_co_occurring: [${topCompetitors.slice(0, 3).map(c => `"${c
 - Return output strictly formatted as JSON matching this schema: {"one_liner":"your sentence"}`;
 
     try {
-        const result = await callGemini(prompt, 'gemini-2.0-flash', 256);
+        const result = await callGemini(prompt, 'gemini-3.8-flash', 256);
         if (result.text && result.text.length > 10) {
             let text = result.text;
             // Unwrap JSON — callGemini uses responseMimeType: 'application/json'
@@ -207,7 +207,7 @@ compliance: RFC-2119
 - Return output strictly formatted as JSON matching this schema: {"intro":"your 2-3 sentences"}`;
 
     try {
-        const result = await callGemini(prompt, 'gemini-2.0-flash', 512);
+        const result = await callGemini(prompt, 'gemini-3.8-flash', 512);
         if (result.text) {
             let text = result.text;
             try {
@@ -298,7 +298,7 @@ compliance: RFC-2119
 - Return output strictly formatted as JSON matching this schema: {"intro":"your 2 sentences"}`;
 
     try {
-        const result = await callGemini(prompt, 'gemini-2.0-flash', 512);
+        const result = await callGemini(prompt, 'gemini-3.8-flash', 512);
         if (result.text) {
             let text = result.text;
             try {
@@ -350,7 +350,7 @@ ${supplementalSummary ? `- input_supplemental_context: "${supplementalSummary}"`
 - Return output strictly formatted as JSON matching this schema: {"analysis":"HTML paragraphs"}`;
 
     try {
-        const result = await callGemini(prompt, 'gemini-2.0-flash', 1024);
+        const result = await callGemini(prompt, 'gemini-3.8-flash', 1024);
         if (!result.text) {
             console.error(`[fillAnalysis] Gemini returned no text: ${result.error || 'Unknown'}`);
             return '';
@@ -393,7 +393,7 @@ ${supplementalSummary ? `- input_supplemental_context: "${supplementalSummary}"`
 - The output MUST NOT mention "Fodda".`;
 
     try {
-        const result = await callGemini(prompt, 'gemini-2.0-flash', 1024);
+        const result = await callGemini(prompt, 'gemini-3.8-flash', 1024);
         if (!result.text) {
             console.error(`[fillBrandVerdict] Gemini returned no text: ${result.error || 'Unknown'}`);
             return { title: '', body: '', competitive_insight: '' };

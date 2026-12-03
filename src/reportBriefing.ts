@@ -441,7 +441,7 @@ Produce a single JSON object with these exact keys:
 STRICT RULE: Do NOT mention tokens, shared payment tokens, SPT, or pricing mechanics.`;
 
     try {
-        const resp = await callGemini(prompt, 'gemini-2.0-flash', 1500);
+        const resp = await callGemini(prompt, 'gemini-3.8-flash', 1500);
         if (!resp.text || resp.error) return null;
 
         let parsed: any;

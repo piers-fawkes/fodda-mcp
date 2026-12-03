@@ -110,7 +110,7 @@ async function generateSubThemes(
     const count = isHeavy ? 5 : 4;
     try {
         const payload = {
-            model: 'gemini-2.0-flash',
+            model: 'gemini-3.5-flash-lite',
             system_instruction: `You are a senior research strategist. Given a topic, generate exactly ${count} specific, distinct research sub-themes. Each sub-theme MUST name a concrete angle relevant to the specific topic (e.g. category sizing with forecasts, key competitive players/brands, channel dynamics like DTC vs wholesale, consumer behavior or moderation shifts, technology and format innovation). Output ONLY a JSON array of ${count} short strings (5-12 words each). Do NOT repeat the full query phrase verbatim in every string.`,
             input: [{ type: 'text', text: routingTopic }],
             response_mime_type: 'application/json',

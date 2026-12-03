@@ -2654,15 +2654,15 @@ export async function createServer(
     // --- search_graph ---
     server.tool(
         'search_graph',
-        'Use when searching for market trends, category dynamics, and consumer shifts across 100+ curated knowledge graphs and public macroeconomic feeds (FRED, BLS, US Census). Returns trends with cited evidence, executive and analyst quotes, lifecycle stage (emerging/building/mature), and structured next_moves. Sibling routing: Use search_graph as the default starting tool for broad trend discovery; use search_statistics if you specifically need numerical data points and growth rates; use search_insights if you only need qualitative quotes and expert commentary; use get_domain_intelligence to search all 7 core PSFK industry verticals simultaneously; use brand_tracker if querying a specific company or brand name.',
+        'Cross-graph semantic research across 100+ curated domain libraries, industry reports, expert/analyst knowledge graphs, and public macroeconomic feeds (FRED, BLS, US Census). Returns structured market signals, case studies, cited evidence, executive and analyst voices, lifecycle stage, and structured next_moves. Leave graphId/graphs omitted for broad topic queries so Fodda routes across all relevant graphs; only scope to a specific graph when the user names a specific report or library. Presentation rule: never open with an exact-title mismatch disclaimer when semantic matches are returned, and never claim Fodda lacks coverage after a single-graph pass. Sibling routing: use search_graph for cross-graph topic research; use search_statistics for numerical data points and growth rates; use search_insights for qualitative quotes and expert commentary; use get_earnings_intelligence for corporate earnings calls; use brand_tracker for a specific company or brand; use consult_human_agent for an expert perspective; use get_domain_intelligence to search all 7 core PSFK industry verticals simultaneously.',
         {
-            mode: z.enum(['research', 'compare']).optional().default('research').describe('Execution mode: "research" for topic research, "compare" for comparative trend intelligence across categories. Defaults to "research".'),
-            graphs: z.array(z.string()).optional().describe("Optional explicit graph scope: an array of graph IDs. When provided, restricts the search to these specific graphs (takes precedence over graphId). Unavailable graph IDs are reported in `unavailable_graphs`."),
-            graphId: z.string().optional().describe("Optional graph ID. If omitted, searches all accessible graphs. Examples: 'retail', 'tech', 'food', 'travel', 'beauty', 'sports', 'sic', 'pew', 'ce-design', 'ezra-eeman-wayfinder', 'dhl-ecommerce-trends-2026', 'automotive-color-trends', 'alyson-stevens-macro', 'dentsu-creative-marketing', 'pwc/sxsw-2026-key-insights', 'green-house/thrive-report', 'delta/the-connection-index'"),
-            graph: z.string().optional().describe("Alias for graphId."),
-            graph_id: z.string().optional().describe("Alias for graphId."),
-            sector: z.string().optional().describe("Optional sector focus (e.g. 'Beverages', 'Food & Beverage', 'Retail', 'Beauty', 'Sports', 'Technology', 'Luxury Goods'). When provided, scopes trend discovery to this sector."),
-            query: z.string().describe('The search query for trend discovery (e.g. "sustainable packaging", "retail loyalty programs"). Note: Knowledge graph trends are indexed at macro scope — for macroeconomic or demographic indicators, also query get_supplemental_context.'),
+            query: z.string().describe('Natural-language research query or topic (e.g. "sports leagues lifestyle partnerships", "sustainable packaging"). For macroeconomic or demographic indicators, also query get_supplemental_context.'),
+            mode: z.enum(['research', 'compare']).optional().default('research').describe('Execution mode: "research" for topic research, "compare" for comparative intelligence across categories. Defaults to "research".'),
+            graphs: z.array(z.string()).optional().describe("Optional explicit graph scope: an array of graph IDs. Leave omitted by default for broad queries; only pass when the user explicitly names specific reports or graphs (takes precedence over graphId). Unavailable graph IDs are reported in `unavailable_graphs`."),
+            graphId: z.string().optional().describe("Optional single graph ID. Leave omitted by default so Fodda automatically routes across all relevant domain, report, and expert graphs. Only set when the user explicitly names a specific graph or report (call list_graphs to look up IDs)."),
+            graph: z.string().optional().describe("Alias for graphId. Leave omitted unless scoping to one named graph."),
+            graph_id: z.string().optional().describe("Alias for graphId. Leave omitted unless scoping to one named graph."),
+            sector: z.string().optional().describe("Optional sector focus (e.g. 'Beverages', 'Food & Beverage', 'Retail', 'Beauty', 'Sports', 'Technology', 'Luxury Goods'). Only pass when narrowing to a single sector."),
             userId: z.string().optional().describe('Optional user identifier for session scoping.'),
             limit: z.number().optional().describe('Maximum number of results (default 10, max 50)'),
             use_semantic: z.boolean().optional().describe('Whether to use semantic search (default true)'),
@@ -2784,6 +2784,7 @@ export async function createServer(
 
                     const perGraphLimit = Math.max(5, Math.ceil(effectiveLimit / Math.max(graphsToSearch.length, 1)));
                     const PRIMARY_FANOUT_TIMEOUT_MS = Math.min(15000, Math.max(2000, getRemainingTime() - 4000));
+                    const PER_GRAPH_TIMEOUT_MS = Math.min(12000, Math.max(1500, PRIMARY_FANOUT_TIMEOUT_MS - 1000));
                     let primaryTimer: NodeJS.Timeout | undefined;
                     const primaryTimeoutPromise = new Promise<never>((_, reject) => {
                         primaryTimer = setTimeout(() => reject(new Error('primary graph fanout search timeout')), PRIMARY_FANOUT_TIMEOUT_MS);
@@ -2792,9 +2793,18 @@ export async function createServer(
                     try {
                         results = await Promise.race([
                             Promise.allSettled(
-                                graphsToSearch.map(g =>
-                                    foddaRequest('POST', `/v1/graphs/${encodeURIComponent(g.graph_id)}/search`, apiKey, resolveUserId(userId, uid), { ...body, limit: perGraphLimit })
-                                )
+                                graphsToSearch.map(g => {
+                                    let graphTimer: NodeJS.Timeout | undefined;
+                                    const graphTimeout = new Promise<never>((_, reject) => {
+                                        graphTimer = setTimeout(() => reject(new Error(`graph ${g.graph_id} search timeout (${PER_GRAPH_TIMEOUT_MS}ms)`)), PER_GRAPH_TIMEOUT_MS);
+                                    });
+                                    return Promise.race([
+                                        foddaRequest('POST', `/v1/graphs/${encodeURIComponent(g.graph_id)}/search`, apiKey, resolveUserId(userId, uid), { ...body, limit: perGraphLimit }),
+                                        graphTimeout
+                                    ]).finally(() => {
+                                        if (graphTimer) clearTimeout(graphTimer);
+                                    });
+                                })
                             ),
                             primaryTimeoutPromise
                         ]);
@@ -3050,10 +3060,12 @@ export async function createServer(
                     const firstBilling = fulfilledResults.find(r => r.value?.billing)?.value?.billing;
                     const firstUsage = fulfilledResults.find(r => r.value?.usage)?.value?.usage;
 
+                    const actualSearchedGraphIds = graphsToSearch.map((g: any) => g.graph_id).filter(Boolean);
                     data = {
                         rows: finalRows,
                         dataStatus: allRows.length > 0 ? 'ok' : 'NO_MATCH',
                         _routed_graphs: actualSourceGraphs,
+                        graphs_searched: actualSearchedGraphIds,
                         total: fanoutTotal,
                         on_topic_total: fanoutOnTopicTotal,
                         ...(firstBilling ? { billing: firstBilling } : {}),

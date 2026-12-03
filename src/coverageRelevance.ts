@@ -2266,16 +2266,20 @@ export async function generateNextMoves(
     }
 
     // Expert: scored lane-fit picker over active analysts using shared findCandidateExperts
-    const candidateExperts = findCandidateExperts(query, {
-        analysts,
-        graphs: catalog,
-        limit: 2,
-        currentAnalystId: options?.currentAnalystId,
-        searchedGraphs,
-        rowsByGraph,
-        status,
-        isBrandTracker: options?.isBrandTracker
-    });
+    // Never force an expert suggestion when coverage is empty (0 rows) — prevents
+    // low-confidence token collisions (e.g. "Member Support" -> healthcare disability support) on a miss.
+    const candidateExperts = status === 'empty'
+        ? []
+        : findCandidateExperts(query, {
+            analysts,
+            graphs: catalog,
+            limit: 2,
+            currentAnalystId: options?.currentAnalystId,
+            searchedGraphs,
+            rowsByGraph,
+            status,
+            isBrandTracker: options?.isBrandTracker
+        });
 
     if (candidateExperts.length > 0 && candidateExperts[0]) {
         specific.expert = candidateExperts[0];

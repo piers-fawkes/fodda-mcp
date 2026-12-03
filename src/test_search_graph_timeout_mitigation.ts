@@ -181,6 +181,146 @@ async function runTests() {
         console.log('  ✅ Test 3 Passed: Graceful response on primary backend hang verified');
     }
 
+    // ---------------------------------------------------------------------------
+    // Test 4: Fan-out per-graph timeout isolates 1 hanging graph without losing fast graphs
+    // ---------------------------------------------------------------------------
+    console.log('\nTest 4: Fan-out per-graph timeout preserves fast graph results when 1 graph hangs');
+    {
+        const twoGraphs = [
+            ...mockGraphs,
+            {
+                graph_id: 'sports',
+                name: 'PSFK Sports Intelligence',
+                topics: ['sports', 'retail', 'beverage', 'alcohol'],
+                graph_type: 'domain',
+                status: 'live',
+                trend_count: 40,
+                signal_count: 150,
+                author: 'PSFK',
+                company: 'PSFK',
+                last_synced: '2026-04-01T00:00:00.000Z'
+            }
+        ];
+        setCachedCatalogForTesting(
+            { version: '1.0', generated_at: new Date().toISOString(), graph_count: twoGraphs.length, graphs: twoGraphs as any },
+            []
+        );
+
+        const startTime = Date.now();
+        const mockFoddaRequest = async (method: string, path: string) => {
+            if (path.includes('/v1/graphs/food/search')) {
+                return {
+                    rows: [
+                        {
+                            trendId: 'trend_fast_graph',
+                            trendName: 'Fast Graph Retail Signal',
+                            summary: 'Returned promptly while sibling graph hung.',
+                            relevance_score: 0.91,
+                            signal_score: 88,
+                            graphId: 'food'
+                        }
+                    ],
+                    total: 1,
+                    on_topic_total: 1,
+                    dataStatus: 'ok'
+                };
+            }
+            if (path.includes('/v1/graphs/sports/search')) {
+                return new Promise((resolve) => setTimeout(() => resolve({ rows: [] }), 40000));
+            }
+            if (path.includes('/v1/supplemental/suggest')) return [];
+            if (path.includes('/v1/supplemental/')) return null;
+            return { ok: true };
+        };
+
+        const server = await createServer(
+            'sk_live_test_key',
+            'test_user@example.com',
+            mockFoddaRequest as any,
+            (async () => ({})) as any,
+            () => 'widget_html',
+            () => 'http://localhost'
+        );
+
+        const tools = (server as any)._registeredTools;
+        const result = await tools.search_graph.handler({
+            query: 'retail beverage sports partnerships'
+        });
+
+        const duration = Date.now() - startTime;
+        console.log(`  Completed in ${duration}ms with 1 fast graph + 1 hanging graph`);
+        assert.ok(duration < 18000, `Expected fan-out isolation < 18,000 ms, took ${duration}ms`);
+        const textContent = result.content[0].text;
+        assert.ok(textContent.includes('Fast Graph Retail Signal') || textContent.includes('trend_fast_graph'), 'Should preserve fast graph result despite hanging sibling graph');
+        console.log('  ✅ Test 4 Passed: Per-graph fan-out timeout isolated hanging sibling graph');
+    }
+
+    // ---------------------------------------------------------------------------
+    // Test 5: Empty fan-out still reports graphs_searched and suppresses fallback expert
+    // ---------------------------------------------------------------------------
+    console.log('\nTest 5: Empty fan-out reports actual graphs_searched and suppresses forced fallback expert');
+    {
+        const twoGraphs = [
+            ...mockGraphs,
+            {
+                graph_id: 'sports',
+                name: 'PSFK Sports Intelligence',
+                topics: ['sports', 'retail', 'beverage', 'alcohol'],
+                graph_type: 'domain',
+                status: 'live',
+                trend_count: 40,
+                signal_count: 150,
+                author: 'PSFK',
+                company: 'PSFK',
+                last_synced: '2026-04-01T00:00:00.000Z'
+            }
+        ];
+        const mockAnalysts = [
+            {
+                analyst_id: 'kylie-smith',
+                name: 'Kylie Smith',
+                status: 'on_request',
+                category: 'human_agent',
+                expert_in: 'healthcare and member support for disabilities',
+                description: 'Supporting people with disabilities and member support services',
+                topics: ['health', 'support', 'member']
+            }
+        ];
+        setCachedCatalogForTesting(
+            { version: '1.0', generated_at: new Date().toISOString(), graph_count: twoGraphs.length, graphs: twoGraphs as any },
+            mockAnalysts as any
+        );
+
+        const mockFoddaRequest = async (method: string, path: string) => {
+            if (path.includes('/v1/graphs/') && path.includes('/search')) {
+                return { rows: [], total: 0, on_topic_total: 0, dataStatus: 'NO_MATCH' };
+            }
+            if (path.includes('/v1/supplemental/suggest')) return [];
+            if (path.includes('/v1/capabilities/recon')) return { is_underspecified: false };
+            return { ok: true };
+        };
+
+        const server = await createServer(
+            'sk_live_test_key',
+            'test_user@example.com',
+            mockFoddaRequest as any,
+            (async () => ({})) as any,
+            () => 'widget_html',
+            () => 'http://localhost'
+        );
+
+        const tools = (server as any)._registeredTools;
+        const result = await tools.search_graph.handler({
+            query: 'independent platforms blending member support'
+        });
+
+        const parsed = JSON.parse(result.content[0].text);
+        assert.ok(Array.isArray(parsed.coverage?.graphs_searched) && parsed.coverage.graphs_searched.length > 0, `Expected non-empty coverage.graphs_searched on 0-row fan-out, got: ${JSON.stringify(parsed.coverage?.graphs_searched)}`);
+        assert.strictEqual(parsed.next_moves?.specific?.expert, undefined, 'Expected no forced expert suggestion when coverage is empty');
+        assert.strictEqual(parsed.next_moves?.specialist, undefined, 'Expected no specialist prompt when coverage is empty');
+        console.log(`  ✅ Test 5 Passed: graphs_searched=${JSON.stringify(parsed.coverage.graphs_searched)}, no fallback expert emitted on empty coverage`);
+    }
+
     console.log('\nAll search_graph timeout mitigation tests passed successfully!');
 }
 
