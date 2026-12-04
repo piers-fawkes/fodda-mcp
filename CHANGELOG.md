@@ -5,6 +5,13 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-04
+
+### Changed
+- **Repo Hygiene & Briefs Archive (Brief 2):**
+  - Moved `12` shipped root `Brief *.md` files and `5` root brief-companion/handoff notes (`NEW_GRAPH_CE_DESIGN_BRIEF.md`, `fodda-mcp-fix-spec.md`, `LINKEDIN_TOOLS_API_NOTE.md`, `Phase C — MORNING REPORT.md`, `Response — Web Surfaces + Quick Wins.md`) into gitignored `briefs/archive/YYYY-MM/` and removed them from git tracking on `main`.
+  - Archived `176` pre-`2026-11-20` shipped/closed briefs from `briefs/` into `briefs/archive/YYYY-MM/` (`2026-04` through `2026-11`), keeping `11` recent (`>= 2026-11-20`), template, OKR, and active backburner briefs in `briefs/` and all `19` core/reference root docs (`+ CLAUDE.md -> AGENTS.md`) untouched.
+
 ## [1.46.163] - 2026-12-04
 
 ### Changed
