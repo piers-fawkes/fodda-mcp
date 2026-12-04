@@ -61,11 +61,22 @@ else
   echo "If not yet configured, run: mcp-publisher login dns --domain fodda.ai --private-key YOUR_PRIVATE_KEY"
 fi
 
-# 6. Publish to MCP Registry
+# 6. Publish to MCP Registry (main server + 5 offering manifests)
 echo ""
 echo "Publishing to MCP Registry..."
 cd "$ROOT_DIR"
-mcp-publisher publish
+mcp-publisher publish server.json
+for manifest in \
+  fodda_mcp_brand_intelligence_server.json \
+  fodda_mcp_deep_research_server.json \
+  fodda_mcp_earnings_intelligence_server.json \
+  fodda_mcp_expert_consult_server.json \
+  fodda_mcp_topic_research_server.json; do
+  if [ -f "$manifest" ]; then
+    echo "  Publishing $manifest..."
+    mcp-publisher publish "$manifest"
+  fi
+done
 
 echo ""
 echo "🎉 Published! Verify at:"

@@ -132,6 +132,25 @@ if (FIX) {
   console.log(green('    → fodda_mcp_server.json fixed'));
 }
 
+// 5 offering manifests (registry publish sources)
+const OFFERING_MANIFESTS = [
+  { file: 'fodda_mcp_brand_intelligence_server.json', name: 'ai.fodda/brand-intelligence' },
+  { file: 'fodda_mcp_deep_research_server.json', name: 'ai.fodda/deep-research' },
+  { file: 'fodda_mcp_earnings_intelligence_server.json', name: 'ai.fodda/earnings-intelligence' },
+  { file: 'fodda_mcp_expert_consult_server.json', name: 'ai.fodda/expert-consult' },
+  { file: 'fodda_mcp_topic_research_server.json', name: 'ai.fodda/topic-research' },
+];
+
+for (const { file } of OFFERING_MANIFESTS) {
+  const m = readJSON(file);
+  diff(file, 'version', VERSION, m.version);
+  if (FIX) {
+    m.version = VERSION;
+    write(file, JSON.stringify(m, null, 2) + '\n');
+    console.log(green(`    → ${file} fixed`));
+  }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // § 3. Regenerate tools-manifest.json
 // ─────────────────────────────────────────────────────────────────────────────
@@ -172,13 +191,35 @@ if (a2aHasEarnings && a2aHasSPT && a2aHasExperts) {
 
 console.log('\n── Live surface diffs ──');
 
-// 5a. MCP Registry
-const registry = await fetchJSON('https://registry.modelcontextprotocol.io/v0.1/servers/ai.fodda/mcp-server');
-if (registry._error) {
-  console.log(yellow(`  ⚠ MCP Registry: ${registry._error}`));
+// 5a. MCP Registry (main server + 5 offerings)
+const registrySearch = await fetchJSON('https://registry.modelcontextprotocol.io/v0.1/servers?search=ai.fodda');
+if (registrySearch._error) {
+  console.log(yellow(`  ⚠ MCP Registry: ${registrySearch._error}`));
 } else {
-  diff('MCP Registry', 'version', VERSION, registry.version);
-  diff('MCP Registry', 'description', REGISTRY_DESCRIPTION, registry.description);
+  const allEntries = registrySearch.servers || [];
+  const latestActive = (name) => {
+    const matches = allEntries
+      .filter(e => e.server?.name === name && e._meta?.['io.modelcontextprotocol.registry/official']?.status === 'active')
+      .sort((a, b) => new Date(b._meta['io.modelcontextprotocol.registry/official'].updatedAt) - new Date(a._meta['io.modelcontextprotocol.registry/official'].updatedAt));
+    return matches[0]?.server;
+  };
+
+  const mainServer = latestActive('ai.fodda/mcp-server');
+  if (!mainServer) {
+    console.log(yellow('  ⚠ MCP Registry: ai.fodda/mcp-server not found'));
+  } else {
+    diff('MCP Registry (ai.fodda/mcp-server)', 'version', VERSION, mainServer.version);
+    diff('MCP Registry (ai.fodda/mcp-server)', 'description', REGISTRY_DESCRIPTION, mainServer.description);
+  }
+
+  for (const { name } of OFFERING_MANIFESTS) {
+    const entry = latestActive(name);
+    if (!entry) {
+      console.log(yellow(`  ⚠ MCP Registry: ${name} not found`));
+    } else {
+      diff(`MCP Registry (${name})`, 'version', VERSION, entry.version);
+    }
+  }
 }
 
 // 5b. npm
