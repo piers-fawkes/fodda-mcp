@@ -5,9 +5,18 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - 2026-12-03
+## [1.46.163] - 2026-12-04
 
 ### Changed
+- **Phase 2 Canonical Personal Context Card Hydration on Session Start (`src/toolHandlers.ts`):**
+  - Added `buildCompactContextCard()` and parallel, fail-open `fetchUserContextCard()` (`GET /v1/user/context`, `1500ms` timeout, `0` API calls billed) across MCP session initialization (`createServer`), `list_graphs`, and `get_my_account`.
+  - Surfaced compact `context_card: { identity, working_memory, prompt_block }` (stripping internal provenance fields, stale >30-day working memory, and raw Airtable record IDs) plus `framing_directive` when non-empty, degrading cleanly with zero errors and zero profile-setup nagging when empty, errored, or timed out (`update_user_profile` remains disabled).
+  - Appended non-nagging `CONTEXT CARD FRAMING` guidance to MCP `instructions` (suppressing private `prompt_block` text in static instructions on scoped `claude`/`chatgpt` connectors while keeping the generic framing directive).
+- **MCP Registry & Discovery Sync (`scripts/sync-discovery.mjs`, `scripts/publish_registry.sh`, `deploy_cloud_run.sh`, `fodda_mcp_server.json`, `fodda_mcp_*_server.json`):**
+  - Wired `node scripts/sync-discovery.mjs` as a post-deploy check in `deploy_cloud_run.sh` so version/registry drift is flagged on every deploy.
+  - Extended `scripts/sync-discovery.mjs` to sync and live-diff all 5 offering manifests (`brand-intelligence`, `deep-research`, `earnings-intelligence`, `expert-consult`, `topic-research`) alongside `fodda_mcp_server.json`, and fixed the MCP Registry API check URL (`?search=ai.fodda` instead of the 404 path).
+  - Updated `scripts/publish_registry.sh` to publish all 5 offering manifests in addition to `server.json`.
+  - Stamped `1.46.162` into `fodda_mcp_server.json` and all 5 offering manifests; deleted stale remote branch `origin/chore/sync-deployed-mcp-state`.
 - **Evidence Citation Formatter (`src/enrichment.ts`):**
   - Updated `enrichEvidence` to read `source_url || sourceUrl || url || link` so `formatted_citation` and `short_citation` render markdown links instead of `"(no link available)"` when `POST /v1/search` returns snake_case `source_url`.
 - **Stepped Unified Search (`search_graph` → `POST /v1/search`), 4-Layer `brand_tracker` Metering & Single-Layer Overrides (`src/toolHandlers.ts`, `tools-manifest.json`, `src/test_stepped_search_and_layer_billing.ts`, `src/test_per_call_billing.ts`, `src/test_search_graph_timeout_mitigation.ts`):**

@@ -695,6 +695,130 @@ function resolveUserId(sessionUserId: string, toolProvidedUid?: string): string 
     return 'anonymous';
 }
 
+// ── Phase 2: Canonical Personal Context Card Hydration (0 API calls, fail-open) ──
+export const USER_CONTEXT_TIMEOUT_MS = 1500;
+
+export const CONTEXT_CARD_FRAMING_DIRECTIVE =
+    "When context_card.prompt_block is present, calibrate examples, depth, and strategic trade-offs to the user's business reality and active project/last session naturally without reciting their bio back unprompted.";
+
+export interface CompactContextCardIdentity {
+    display_name: string | null;
+    role: string | null;
+    company: string | null;
+    business_summary: string | null;
+    standing_domains: string[];
+}
+
+export interface CompactContextCardWorkingMemory {
+    project_summary: string | null;
+    last_walk_thesis: string | null;
+    active_themes: string[];
+    last_session: Record<string, any> | null;
+}
+
+export interface CompactContextCard {
+    identity: CompactContextCardIdentity;
+    working_memory: CompactContextCardWorkingMemory;
+    prompt_block: string | null;
+}
+
+function cleanContextCardString(val: unknown, rejectAirtableRecId: boolean = false): string | null {
+    if (typeof val !== 'string') return null;
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    if (rejectAirtableRecId && /^rec[A-Za-z0-9]{14}$/.test(trimmed)) return null;
+    return trimmed;
+}
+
+function cleanContextCardStringArray(val: unknown): string[] {
+    if (!Array.isArray(val)) return [];
+    return val
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map(item => item.trim());
+}
+
+function cleanContextCardLastSession(val: unknown): Record<string, any> | null {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return null;
+    const obj = val as Record<string, any>;
+    const headline = cleanContextCardString(obj.headline);
+    const takeaway = cleanContextCardString(obj.takeaway);
+    if (!headline && !takeaway) return null;
+    const out: Record<string, any> = {};
+    if (typeof obj.surface === 'string' && obj.surface.trim()) out.surface = obj.surface.trim();
+    if (typeof obj.expert_slug === 'string' && obj.expert_slug.trim()) out.expert_slug = obj.expert_slug.trim();
+    if (typeof obj.expert_name === 'string' && obj.expert_name.trim()) out.expert_name = obj.expert_name.trim();
+    if (headline) out.headline = headline;
+    if (takeaway) out.takeaway = takeaway;
+    if (Array.isArray(obj.next_steps)) {
+        const steps = cleanContextCardStringArray(obj.next_steps);
+        if (steps.length > 0) out.next_steps = steps;
+    }
+    if (typeof obj.at === 'string' && obj.at.trim()) out.at = obj.at.trim();
+    return out;
+}
+
+/**
+ * Project a compact `{ identity, working_memory, prompt_block }` Context Card
+ * from a `GET /v1/user/context` v2 payload, returning `null` when empty or invalid.
+ */
+export function buildCompactContextCard(raw: any): CompactContextCard | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (raw.ok === false || raw.error) return null;
+
+    const src = (raw.context_card && typeof raw.context_card === 'object' && !Array.isArray(raw.context_card))
+        ? raw.context_card
+        : raw;
+
+    const rawId = (src.identity && typeof src.identity === 'object' && !Array.isArray(src.identity))
+        ? src.identity
+        : {};
+    const rawWm = (src.working_memory && typeof src.working_memory === 'object' && !Array.isArray(src.working_memory))
+        ? src.working_memory
+        : {};
+    const isWmStale = rawWm.is_stale === true;
+
+    const identity: CompactContextCardIdentity = {
+        display_name: cleanContextCardString(rawId.display_name, true),
+        role: cleanContextCardString(rawId.role),
+        company: cleanContextCardString(rawId.company),
+        business_summary: cleanContextCardString(rawId.business_summary),
+        standing_domains: cleanContextCardStringArray(rawId.standing_domains),
+    };
+
+    const working_memory: CompactContextCardWorkingMemory = {
+        project_summary: isWmStale ? null : cleanContextCardString(rawWm.project_summary),
+        last_walk_thesis: isWmStale ? null : cleanContextCardString(rawWm.last_walk_thesis),
+        active_themes: isWmStale ? [] : cleanContextCardStringArray(rawWm.active_themes),
+        last_session: isWmStale ? null : cleanContextCardLastSession(rawWm.last_session),
+    };
+
+    const prompt_block = cleanContextCardString(src.prompt_block);
+
+    const hasIdentity = Boolean(
+        identity.display_name ||
+        identity.role ||
+        identity.company ||
+        identity.business_summary ||
+        identity.standing_domains.length > 0
+    );
+    const hasWorkingMemory = Boolean(
+        working_memory.project_summary ||
+        working_memory.last_walk_thesis ||
+        working_memory.active_themes.length > 0 ||
+        working_memory.last_session
+    );
+
+    if (!hasIdentity && !hasWorkingMemory && !prompt_block) {
+        return null;
+    }
+
+    return {
+        identity,
+        working_memory,
+        prompt_block,
+    };
+}
+
 // Category Gate: Amazon Product Search and US Census Retail Sales should only run for Retail, CPG, Fashion, Beauty
 export function shouldQueryRetailProductSupplementals(brand: string, marketData?: any, primaryGraphId?: string): boolean {
     const brandLower = brand.toLowerCase().trim();
@@ -956,20 +1080,57 @@ export async function createServer(
         return null;
     };
 
-    // Fetch account profile for persona-aware framing (best-effort)
+    // Non-blocking helper to hydrate the user's 3-tier Canonical Context Card (0 API calls billed, 1.5s timeout, fail-open).
+    const fetchUserContextCard = async (
+        uid?: string,
+        timeoutMs: number = USER_CONTEXT_TIMEOUT_MS
+    ): Promise<CompactContextCard | null> => {
+        const resolvedUid = resolveUserId(userId, uid);
+        if (!apiKey && isPlaceholderUserId(resolvedUid)) {
+            return null;
+        }
+        if (sptCtx && !apiKey && isPlaceholderUserId(resolvedUid)) {
+            return null;
+        }
+        let timer: NodeJS.Timeout | undefined;
+        try {
+            const reqPromise = Promise.resolve(
+                foddaRequest('GET', '/v1/user/context', apiKey, resolvedUid)
+            ).catch(() => null);
+            const raced = await Promise.race([
+                reqPromise,
+                new Promise<null>((resolve) => {
+                    timer = setTimeout(() => resolve(null), timeoutMs);
+                }),
+            ]);
+            if (timer) clearTimeout(timer);
+            return buildCompactContextCard(raced);
+        } catch {
+            if (timer) clearTimeout(timer);
+            return null;
+        }
+    };
+
+    // Fetch account profile and Canonical Context Card in parallel for persona-aware framing (best-effort)
     let accountProfile: AccountProfile | undefined;
+    let sessionContextCard: CompactContextCard | null = null;
     let sessionDisabledGraphs = new Set<string>();
     let sessionSkills: SkillConfig[] = [];
     let discoveredSkills: DiscoveredSkill[] = [];
+    const contextCardInitPromise = fetchUserContextCard(undefined, USER_CONTEXT_TIMEOUT_MS);
     try {
         // H2: Race the /v1/graphs call against a 5s timeout so a slow upstream
         // never blocks the MCP initialize handshake. Degrades gracefully —
         // missing account profile means no persona-aware framing, but tools work.
         const INIT_TIMEOUT_MS = 5000;
+        let initTimer: NodeJS.Timeout | undefined;
         const graphsData = await Promise.race([
             foddaRequest('GET', '/v1/graphs?view=mcp', apiKey, userId),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), INIT_TIMEOUT_MS)),
+            new Promise<null>((resolve) => {
+                initTimer = setTimeout(() => resolve(null), INIT_TIMEOUT_MS);
+            }),
         ]);
+        if (initTimer) clearTimeout(initTimer);
         if (graphsData?._account) {
             accountProfile = graphsData._account as AccountProfile;
             console.error(`[persona] Account profile loaded: isProfessionalServices=${accountProfile.isProfessionalServices}, jobTitle=${accountProfile.jobTitle}, company=${accountProfile.companyName}`);
@@ -1018,6 +1179,7 @@ export async function createServer(
     } catch (err) {
         console.error('[persona] Failed to fetch account profile — proceeding without persona framing');
     }
+    sessionContextCard = await contextCardInitPromise;
 
     // Note: trial accounts are retired and handled entirely server-side by the API
     // (rejected as no-longer-valid, or surfaced reactively via errorHandling.ts).
@@ -1161,6 +1323,9 @@ export async function createServer(
         if (accountProfile?.companyName && accountProfile.companyName.trim()) {
             return accountProfile.companyName.trim();
         }
+        if (sessionContextCard?.identity?.company && sessionContextCard.identity.company.trim()) {
+            return sessionContextCard.identity.company.trim();
+        }
         if (accountProfile?.userContext) {
             // Match explicit brand: or client: keys only
             const m = accountProfile.userContext.match(/\b(?:brand|client):\s*["']?([A-Za-z0-9&' -]{2,40}?)["']?(?:[.,;\n\r]|$)/i);
@@ -1255,11 +1420,22 @@ export async function createServer(
         };
     });
 
+    const isScopedSession = sessionSource === 'chatgpt' || sessionSource === 'claude';
+    const baseInstructions = buildSystemPrompt(accountProfile, skillPromptMeta, entryId, sessionSource, allowedTools);
+    const contextCardInstructionParts = [
+        `CONTEXT CARD FRAMING: ${CONTEXT_CARD_FRAMING_DIRECTIVE} Do not ask or nag the user to create, save, or update a profile when context_card is empty.`,
+        (!isScopedSession && sessionContextCard?.prompt_block) ? sessionContextCard.prompt_block : '',
+    ].filter(Boolean);
+    // Preserve byte-identical server_instructions on /chatgpt per .agents/rules/chatgpt-listing.md
+    const serverInstructions = sessionSource === 'chatgpt'
+        ? baseInstructions
+        : `${baseInstructions}\n\n${contextCardInstructionParts.join('\n')}`;
+
     const server = new McpServer({
         name: 'fodda_mcp',
         version: MCP_SERVER_VERSION,
     }, {
-        instructions: buildSystemPrompt(accountProfile, skillPromptMeta, entryId, sessionSource, allowedTools),
+        instructions: serverInstructions,
     });
     (server as any)._sessionTracker = sessionTracker;
 
@@ -1434,8 +1610,10 @@ export async function createServer(
         {},
         { title: 'Check Account Status', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         async () => {
+            const contextCardPromise = fetchUserContextCard(undefined, USER_CONTEXT_TIMEOUT_MS);
             try {
                 // Fetch fresh account data from /v1/account (with fallback to /v1/graphs?view=mcp during deployment rollover)
+                // in parallel with GET /v1/user/context (non-blocking, 1.5s timeout, fail-open, 0 API calls billed).
                 let data: any;
                 try {
                     data = await foddaRequest('GET', '/v1/account', apiKey, userId);
@@ -1446,6 +1624,7 @@ export async function createServer(
                         throw e;
                     }
                 }
+                const contextCard = await contextCardPromise;
                 const account = data?._account;
 
                 if (!account) {
@@ -1498,6 +1677,12 @@ export async function createServer(
                     if (account.profile.company) status.profile.company = account.profile.company;
                     if (account.profile.jobTitle) status.profile.job_title = account.profile.jobTitle;
                 }
+                if (contextCard) {
+                    status.context_card = contextCard;
+                    if (contextCard.prompt_block) {
+                        status.framing_directive = CONTEXT_CARD_FRAMING_DIRECTIVE;
+                    }
+                }
                 status.manage_url = 'https://app.fodda.ai/account';
                 if (!isScopedConnector) {
                     if (account.stripe_link) status.stripe_link = account.stripe_link;
@@ -1521,6 +1706,7 @@ export async function createServer(
                     }]
                 };
             } catch (err: any) {
+                await contextCardPromise;
                 const status = err.response?.status;
                 const errData = err.response?.data?.error || err.response?.data || {};
                 if (status === 402 || errData.code === 'CREDITS_EXHAUSTED' || errData.status === 'CREDITS_EXHAUSTED') {
@@ -1564,8 +1750,15 @@ export async function createServer(
         { userId: z.string().optional().describe('Optional user identifier. Authenticated users are identified automatically via API key. For trial users, this helps track usage.') },
         { title: 'List Knowledge Graphs', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         async ({ userId: uid }) => {
+            const contextCardPromise = fetchUserContextCard(uid, USER_CONTEXT_TIMEOUT_MS);
             try {
-                const data = await foddaRequest('GET', '/v1/graphs?view=mcp', apiKey, resolveUserId(userId, uid));
+                const [rawData, contextCard] = await Promise.all([
+                    foddaRequest('GET', '/v1/graphs?view=mcp', apiKey, resolveUserId(userId, uid)),
+                    contextCardPromise,
+                ]);
+                const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
+                    ? { ...rawData }
+                    : rawData;
 
                 // P0: Apply allowlist serializer — strips PII (owner_email) and CMS bloat fields,
                 // and sanitizes any routing text baked into description. Routing guidance is then
@@ -1582,10 +1775,19 @@ export async function createServer(
                 }
 
                 // Strip _account from list_graphs output (use get_my_account instead)
-                if (data) delete data._account;
+                if (data && typeof data === 'object' && !Array.isArray(data)) {
+                    delete data._account;
+                    if (contextCard) {
+                        data.context_card = contextCard;
+                        if (contextCard.prompt_block) {
+                            data.framing_directive = CONTEXT_CARD_FRAMING_DIRECTIVE;
+                        }
+                    }
+                }
 
                 return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
             } catch (err: any) {
+                await contextCardPromise;
                 const trialResult = await handleTrialCreditExhaustion(err, apiKey, userId, sessionSource);
                 if (trialResult) return trialResult;
                 return await handleAccessError(err, 'list_graphs', userId, apiKey, sessionSource);
