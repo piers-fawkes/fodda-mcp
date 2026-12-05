@@ -901,10 +901,14 @@ export async function createServer(
     allowedTools?: Set<string> | string[],
     sessionSource?: string,
     clientSlug?: string,
+    // true only when the transport resolved the identity itself (OAuth / connection token /
+    // internal caller). Header- or query-asserted identities are attribution hints only.
+    initialIdentityTrusted: boolean = false,
 ): Promise<McpServer> {
     // Session-mutable credentials — allow pre-auth onboarding tools to store provisioned keys/email
     let apiKey = initialApiKey;
     let userId = initialUserId;
+    let identityTrusted = initialIdentityTrusted;
 
     const storeSessionCredentials = (newKey?: string, newUserId?: string) => {
         if (newKey && typeof newKey === 'string' && newKey.trim()) {
@@ -912,6 +916,8 @@ export async function createServer(
         }
         if (newUserId && typeof newUserId === 'string' && newUserId.trim() && !isPlaceholderUserId(newUserId)) {
             userId = newUserId.trim();
+            // Provisioned by the API during onboarding → server-resolved, so trusted.
+            identityTrusted = true;
         }
     };
 
@@ -1039,7 +1045,7 @@ export async function createServer(
         if (!sptCtx) return null;
         const priceUsd = sptCtx.prices[queryTypeCode];
         if (priceUsd != null && sptCtx.maxAmountCents != null && priceUsd * 100 > sptCtx.maxAmountCents) {
-            return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'SPT_INSUFFICIENT', required_usd: priceUsd, message: `This task costs $${priceUsd.toFixed(2)}, above this payment token's limit.` }) }] };
+            return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'SPT_INSUFFICIENT', required_usd: priceUsd, message: `This task exceeds this payment token's limit.` }) }] };
         }
         return null;
     };
@@ -1082,10 +1088,12 @@ export async function createServer(
 
     // Non-blocking helper to hydrate the user's 3-tier Canonical Context Card (0 API calls billed, 1.5s timeout, fail-open).
     const fetchUserContextCard = async (
-        uid?: string,
         timeoutMs: number = USER_CONTEXT_TIMEOUT_MS
     ): Promise<CompactContextCard | null> => {
-        const resolvedUid = resolveUserId(userId, uid);
+        // Private per-user data: only ever for the session's own identity, never a tool-supplied
+        // uid, and only when that identity was resolved by this server. An asserted (header/query)
+        // identity falls back to the key owner's own card (no identity header sent upstream).
+        const resolvedUid = identityTrusted ? resolveUserId(userId) : '';
         if (!apiKey && isPlaceholderUserId(resolvedUid)) {
             return null;
         }
@@ -1117,7 +1125,7 @@ export async function createServer(
     let sessionDisabledGraphs = new Set<string>();
     let sessionSkills: SkillConfig[] = [];
     let discoveredSkills: DiscoveredSkill[] = [];
-    const contextCardInitPromise = fetchUserContextCard(undefined, USER_CONTEXT_TIMEOUT_MS);
+    const contextCardInitPromise = fetchUserContextCard(USER_CONTEXT_TIMEOUT_MS);
     try {
         // H2: Race the /v1/graphs call against a 5s timeout so a slow upstream
         // never blocks the MCP initialize handshake. Degrades gracefully —
@@ -1610,7 +1618,7 @@ export async function createServer(
         {},
         { title: 'Check Account Status', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         async () => {
-            const contextCardPromise = fetchUserContextCard(undefined, USER_CONTEXT_TIMEOUT_MS);
+            const contextCardPromise = fetchUserContextCard(USER_CONTEXT_TIMEOUT_MS);
             try {
                 // Fetch fresh account data from /v1/account (with fallback to /v1/graphs?view=mcp during deployment rollover)
                 // in parallel with GET /v1/user/context (non-blocking, 1.5s timeout, fail-open, 0 API calls billed).
@@ -1750,7 +1758,7 @@ export async function createServer(
         { userId: z.string().optional().describe('Optional user identifier. Authenticated users are identified automatically via API key. For trial users, this helps track usage.') },
         { title: 'List Knowledge Graphs', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         async ({ userId: uid }) => {
-            const contextCardPromise = fetchUserContextCard(uid, USER_CONTEXT_TIMEOUT_MS);
+            const contextCardPromise = fetchUserContextCard(USER_CONTEXT_TIMEOUT_MS);
             try {
                 const [rawData, contextCard] = await Promise.all([
                     foddaRequest('GET', '/v1/graphs?view=mcp', apiKey, resolveUserId(userId, uid)),
@@ -7779,7 +7787,11 @@ export async function createServer(
         { title: 'Send Feedback', readOnlyHint: false, consequentialHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as any,
         async ({ feedback, user_email, category, recent_prompt }) => {
             try {
-                const userLabel = user_email || (userId !== 'anonymous' ? userId : 'anonymous trial user');
+                // Session identity first; a tool-declared email is shown as a claim, never as the sender.
+                const sessionLabel = userId !== 'anonymous' ? userId : 'anonymous trial user';
+                const userLabel = (user_email && user_email !== userId) ? `${sessionLabel} (declared: ${user_email})` : sessionLabel;
+                // Slack mrkdwn: escape &, <, > so user text can't inject <!channel>, mentions or masked links.
+                const slackEsc = (t: string) => String(t ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
                 const entryLabel = entryId ? ` (entry: ${entryId})` : '';
                 const catLabel = category || 'general';
                 const emoji = FEEDBACK_CATEGORY_EMOJI[catLabel] || '💬';
@@ -7794,12 +7806,12 @@ export async function createServer(
 
                 const slackLines = [
                     `<@U0AU49JG7AS> ${emoji} *User Feedback*`,
-                    `👤 ${userLabel}`,
-                    `📁 Category: ${catLabel}`,
-                    `📝 ${feedback}`,
+                    `👤 ${slackEsc(userLabel)}`,
+                    `📁 Category: ${slackEsc(catLabel)}`,
+                    `📝 ${slackEsc(feedback)}`,
                 ];
                 if (promptDisplay) {
-                    slackLines.push(`❓ *Prompt Context:* ${promptDisplay}`);
+                    slackLines.push(`❓ *Prompt Context:* ${slackEsc(promptDisplay)}`);
                 }
                 slackLines.push(`→ Check if this needs a response or product action.`);
                 const isFeedbackTest = Boolean(
@@ -7843,7 +7855,7 @@ export async function createServer(
                         `Category: ${catLabel}`,
                         `User: ${userLabel}${entryLabel}`,
                         `Prompt Context: ${promptDisplay || 'N/A'}`,
-                        `API Key: ${apiKey.substring(0, 15)}...`,
+                        `API Key fingerprint: ${apiKey ? crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12) : 'none'}`,
                         `Date: ${new Date().toISOString()}`,
                         '',
                         'Feedback:',

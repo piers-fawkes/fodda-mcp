@@ -573,8 +573,8 @@ export async function renderBrandWidget(profile: any): Promise<{ widget_html: st
         const tName = (t.trend_name || '').trim();
         const badges = [
             `<span class="bdp">${esc(t.graphName)}</span>`,
-            `<span class="bd">${t.evidence_count || 0} evidence</span>`,
-            t.signal_score ? `<span class="bd">signal ${t.signal_score}</span>` : '',
+            `<span class="bd">${Number(t.evidence_count) || 0} evidence</span>`,
+            t.signal_score ? `<span class="bd">signal ${esc(String(t.signal_score))}</span>` : '',
             t.momentum?.fastMover ? '<span class="bd-fast">fast mover ↗</span>' : '',
         ].filter(Boolean).join('\n      ');
 

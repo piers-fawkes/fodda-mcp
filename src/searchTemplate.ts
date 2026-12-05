@@ -296,7 +296,7 @@ export async function renderSearchWidget(
     // Build Companies section content
     const companiesHtml = buildCompaniesHtml(rows, publisherTokens);
 
-    const signalCountHtml = `<p class="scr-count">${enriched.length} signals across ${sources.filter(s => s !== 'Google Trends' && s !== 'Census Bureau').join(', ')}</p>`;
+    const signalCountHtml = `<p class="scr-count">${enriched.length} signals across ${esc(sources.filter(s => s !== 'Google Trends' && s !== 'Census Bureau').join(', '))}</p>`;
 
     // Build Trends grid server-side
     const smap = Object.fromEntries(STAGES.map(s => [s.id, s]));
@@ -310,10 +310,10 @@ export async function renderSearchWidget(
         return `<div class="tc2">
           <div class="tc2-eyebrow">${esc(t._graphName)} <span class="sep">·</span> ${(stageObj?.label || 'Emerging').toUpperCase()}</div>
           <div class="tc2-top"><p class="tc2-name">${esc(t._name)}</p>
-          <div class="signal ${sc}"><span class="signal-num">${t._signal}</span><span class="signal-meta">signal</span></div></div>
+          <div class="signal ${sc}"><span class="signal-num">${Number(t._signal) || 0}</span><span class="signal-meta">signal</span></div></div>
           <p class="tc2-desc">${esc(t._desc)}</p>
           ${chipsHtml}
-          <div class="tc2-foot"><span class="tc2-graph">${esc(t._graphName)}</span><span>${(t as any).relevance ? (t as any).relevance + '% match' : t._evCount + ' ev.'}</span></div>
+          <div class="tc2-foot"><span class="tc2-graph">${esc(t._graphName)}</span><span>${(t as any).relevance ? (Number((t as any).relevance) || 0) + '% match' : (Number(t._evCount) || 0) + ' ev.'}</span></div>
           <button class="tc2-exp" onclick="if(typeof sendPrompt==='function')sendPrompt(this.getAttribute('data-prompt'))" data-prompt="${esc(queryStr)}">Explore ↗</button></div>`;
     }).join('');
 

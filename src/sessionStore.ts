@@ -29,9 +29,22 @@ export interface StoredOAuthToken {
     expiresAt: number;
 }
 
+/**
+ * Firestore shape for `mcp_oauth_tokens` (v2). The Fodda API key is AES-256-GCM encrypted with a
+ * key derived (HKDF) from the bearer token itself, and the doc id is SHA-256(token). Reading the
+ * collection therefore yields nothing usable without the user's live token.
+ */
+interface EncryptedOAuthDoc {
+    v: 2;
+    iv: string;
+    tag: string;
+    ct: string;
+    expiresAt: number;
+}
+
 const SESSIONS_COLLECTION = 'mcp_sessions';
 const OAUTH_TOKENS_COLLECTION = 'mcp_oauth_tokens';
-const DEFAULT_OAUTH_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_OAUTH_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour ceiling; also capped by the JWT's own exp
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;         // 7 days
 
 // In-memory L1 caches
@@ -62,10 +75,55 @@ export function setDbForTesting(customDb: Firestore | null): void {
 // OAuth Token Resolution Persistence
 // ---------------------------------------------------------------------------
 
+export function hashOAuthToken(rawToken: string): string {
+    return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function deriveOAuthCacheKey(rawToken: string): Buffer {
+    return Buffer.from(crypto.hkdfSync('sha256', Buffer.from(rawToken), Buffer.from('fodda-mcp-oauth-cache'), Buffer.from('v2'), 32));
+}
+
+export function encryptOAuthPayload(rawToken: string, plain: { apiKey: string; userId: string }, expiresAt: number): EncryptedOAuthDoc {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', deriveOAuthCacheKey(rawToken), iv);
+    const ct = Buffer.concat([cipher.update(JSON.stringify(plain), 'utf8'), cipher.final()]);
+    return { v: 2, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), ct: ct.toString('base64'), expiresAt };
+}
+
+export function decryptOAuthPayload(rawToken: string, doc: EncryptedOAuthDoc): { apiKey: string; userId: string } | null {
+    try {
+        const decipher = crypto.createDecipheriv('aes-256-gcm', deriveOAuthCacheKey(rawToken), Buffer.from(doc.iv, 'base64'));
+        decipher.setAuthTag(Buffer.from(doc.tag, 'base64'));
+        const pt = Buffer.concat([decipher.update(Buffer.from(doc.ct, 'base64')), decipher.final()]).toString('utf8');
+        const parsed = JSON.parse(pt);
+        return parsed && typeof parsed.apiKey === 'string' ? { apiKey: parsed.apiKey, userId: String(parsed.userId || '') } : null;
+    } catch {
+        return null;
+    }
+}
+
 /**
- * Retrieve a resolved OAuth token mapping by SHA-256 hash.
+ * Cache lifetime for a resolved token: at most 1h, and never past the JWT's own `exp`.
+ * Opaque tokens (no decodable exp) get the 1h ceiling. Returns 0 for an already-expired JWT.
  */
-export async function getStoredOAuthToken(tokenHash: string): Promise<StoredOAuthToken | null> {
+export function oauthCacheTtlMs(rawToken: string, now: number = Date.now()): number {
+    const parts = rawToken.split('.');
+    if (parts.length === 3) {
+        try {
+            const payload = JSON.parse(Buffer.from(parts[1] || '', 'base64url').toString('utf8'));
+            if (typeof payload?.exp === 'number') {
+                return Math.max(0, Math.min(MAX_OAUTH_TOKEN_TTL_MS, payload.exp * 1000 - now));
+            }
+        } catch { /* not a JWT — fall through */ }
+    }
+    return MAX_OAUTH_TOKEN_TTL_MS;
+}
+
+/**
+ * Retrieve a resolved OAuth token mapping for the raw bearer token.
+ */
+export async function getStoredOAuthToken(rawToken: string): Promise<StoredOAuthToken | null> {
+    const tokenHash = hashOAuthToken(rawToken);
     const mem = l1OAuthCache.get(tokenHash);
     if (mem && mem.expiresAt > Date.now()) {
         return mem;
@@ -75,19 +133,24 @@ export async function getStoredOAuthToken(tokenHash: string): Promise<StoredOAut
     if (!firestore) return null;
 
     try {
-        const doc = await firestore.collection(OAUTH_TOKENS_COLLECTION).doc(tokenHash).get();
+        const ref = firestore.collection(OAUTH_TOKENS_COLLECTION).doc(tokenHash);
+        const doc = await ref.get();
         if (!doc.exists) return null;
-        const data = doc.data() as StoredOAuthToken;
-        if (!data || !data.apiKey) return null;
-
-        if (data.expiresAt && data.expiresAt <= Date.now()) {
-            // Expired in Firestore
-            firestore.collection(OAUTH_TOKENS_COLLECTION).doc(tokenHash).delete().catch(() => {});
+        const data = doc.data() as any;
+        // Legacy (pre-v2) docs hold a raw API key: scrub and treat as a miss.
+        if (!data || data.v !== 2) {
+            ref.delete().catch(() => {});
             return null;
         }
-
-        l1OAuthCache.set(tokenHash, data);
-        return data;
+        if (!data.expiresAt || data.expiresAt <= Date.now()) {
+            ref.delete().catch(() => {});
+            return null;
+        }
+        const plain = decryptOAuthPayload(rawToken, data as EncryptedOAuthDoc);
+        if (!plain?.apiKey) return null;
+        const resolved: StoredOAuthToken = { ...plain, expiresAt: data.expiresAt };
+        l1OAuthCache.set(tokenHash, resolved);
+        return resolved;
     } catch (err: any) {
         console.warn(`[sessionStore] Failed to read OAuth token from Firestore:`, err?.message);
         return null;
@@ -95,24 +158,29 @@ export async function getStoredOAuthToken(tokenHash: string): Promise<StoredOAut
 }
 
 /**
- * Persist a resolved OAuth token mapping.
+ * Persist a resolved OAuth token mapping (encrypted at rest, TTL capped by the token's exp).
  */
 export async function storeOAuthToken(
-    tokenHash: string,
+    rawToken: string,
     apiKey: string,
     userId: string,
-    ttlMs: number = DEFAULT_OAUTH_TOKEN_TTL_MS
+    ttlMs: number = oauthCacheTtlMs(rawToken)
 ): Promise<void> {
+    if (ttlMs <= 0) return;
+    const tokenHash = hashOAuthToken(rawToken);
     const expiresAt = Date.now() + ttlMs;
-    const payload: StoredOAuthToken = { apiKey, userId, expiresAt };
 
-    l1OAuthCache.set(tokenHash, payload);
+    if (l1OAuthCache.size > 10_000) {
+        const now = Date.now();
+        for (const [k, v] of l1OAuthCache) if (v.expiresAt <= now) l1OAuthCache.delete(k);
+    }
+    l1OAuthCache.set(tokenHash, { apiKey, userId, expiresAt });
 
     const firestore = getDb();
     if (!firestore) return;
 
     try {
-        await firestore.collection(OAUTH_TOKENS_COLLECTION).doc(tokenHash).set(payload);
+        await firestore.collection(OAUTH_TOKENS_COLLECTION).doc(tokenHash).set(encryptOAuthPayload(rawToken, { apiKey, userId }, expiresAt));
     } catch (err: any) {
         console.warn(`[sessionStore] Failed to persist OAuth token to Firestore:`, err?.message);
     }

@@ -21,6 +21,7 @@ import { registerA2ARoute } from './a2aHandler.js';
 import { registerAgentFactsRoute } from './agentFacts.js';
 import { getTelemetryStats, recordFeedbackEntry } from './telemetry.js';
 import { getStoredOAuthToken, storeOAuthToken, getStoredSession, storeSession, sessionKeyMatches } from './sessionStore.js';
+import { checkApiKey, rateLimitHit, hashCredential, MCP_RATE_LIMIT_PER_MINUTE, MCP_CONNECTION_TOKEN_RE } from './keyValidation.js';
 import * as dotenv from 'dotenv';
 import {
     API_BASE_URL,
@@ -1125,12 +1126,16 @@ const tokenCache = new Map<string, TokenResolution>();
 const TOKEN_CACHE_TTL_MS = 60 * 1000; // 1 minute TTL
 
 export async function resolveMcpToken(token: string, websiteBaseUrl: string): Promise<TokenResolution> {
+    if (!MCP_CONNECTION_TOKEN_RE.test(token || '')) {
+        throw new Error('Malformed connection token');
+    }
     const cached = tokenCache.get(token);
     if (cached && (Date.now() - cached.fetchedAt < TOKEN_CACHE_TTL_MS)) {
         return cached;
     }
 
-    const secret = process.env.FODDA_MCP_SECRET || process.env.ONBOARD_SECRET || '';
+    // Prefer a dedicated lookup secret so the HMAC signing key never travels as a bearer header.
+    const secret = process.env.MCP_TOKEN_RESOLVE_SECRET || process.env.FODDA_MCP_SECRET || process.env.ONBOARD_SECRET || '';
     if (!secret) {
         console.warn('[token-resolver] Neither FODDA_MCP_SECRET nor ONBOARD_SECRET is set in environment; sending token resolution request without X-Fodda-Mcp-Secret header.');
     }
@@ -1141,7 +1146,8 @@ export async function resolveMcpToken(token: string, websiteBaseUrl: string): Pr
     }
 
     try {
-        const response = await axios.get(`${websiteBaseUrl}/api/mcp-tokens/${token}`, {
+        const response = await axios.get(`${websiteBaseUrl}/api/mcp-tokens/${encodeURIComponent(token)}`, {
+            maxRedirects: 0,
             headers,
             timeout: 5000,
         });
@@ -1156,6 +1162,10 @@ export async function resolveMcpToken(token: string, websiteBaseUrl: string): Pr
             analystId: data.analystId || '',
             fetchedAt: Date.now()
         };
+        if (tokenCache.size > 10_000) {
+            const now = Date.now();
+            for (const [k, v] of tokenCache) if (now - v.fetchedAt >= TOKEN_CACHE_TTL_MS) tokenCache.delete(k);
+        }
         tokenCache.set(token, val);
         return val;
     } catch (err: any) {
@@ -1214,8 +1224,7 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
         // If it's not a standard sk_live_ / sk_trial_ key and not internal auth, send it to clerk-resolve.
         const isClerkJwt = !isSpt && !isInternalAuth && rawBearer.length > 0 && !rawBearer.startsWith('sk_live_') && !rawBearer.startsWith('sk_trial_');
         if (isClerkJwt) {
-            const tokenHash = crypto.createHash('sha256').update(rawBearer).digest('hex');
-            const cachedOAuth = await getStoredOAuthToken(tokenHash);
+            const cachedOAuth = await getStoredOAuthToken(rawBearer);
             if (cachedOAuth?.apiKey) {
                 (req as any).__resolvedApiKey = cachedOAuth.apiKey;
                 (req as any).__resolvedUserId = cachedOAuth.userId || 'oauth_user';
@@ -1232,7 +1241,7 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
                         const resUser = resolveResp.data.user_id || 'oauth_user';
                         (req as any).__resolvedApiKey = resKey;
                         (req as any).__resolvedUserId = resUser;
-                        await storeOAuthToken(tokenHash, resKey, resUser);
+                        await storeOAuthToken(rawBearer, resKey, resUser);
                     } else {
                         return sendAuth401(res, {
                             offeringSlug,
@@ -1304,15 +1313,60 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
             || headerUserId
             || (req.query.user_id as string)
             || (isEmailId ? entryId : 'anonymous'));
+        // Identity is TRUSTED only when this server resolved it (Clerk OAuth → clerk-resolve,
+        // /c/<token> → website token store) or the caller is an internal service. Header/query
+        // identity is only an assertion: it's still forwarded for attribution (the API must verify
+        // account membership), but it never unlocks per-user private data such as the Context Card.
+        const identityTrusted = isInternalAuth
+            || (!!resolvedOAuthUser && resolvedOAuthUser !== 'oauth_user')
+            || !!resolvedEmail;
+        // Session kind / source are attribution hints. Values that change server behaviour
+        // (internal-test suppression, onboarding comp lane, SPT) are honoured only from internal callers.
+        const requestedSessionKind = (req.headers['x-fodda-session-kind'] as string) || (req.query.session_kind as string) || '';
         const defaultSessionKind = isInternalAuth ? 'internal-test' : 'customer';
-        const sessionKind = (req.headers['x-fodda-session-kind'] as string) || (req.query.session_kind as string) || defaultSessionKind;
+        const sessionKind = (requestedSessionKind === 'internal-test' && !isInternalAuth)
+            ? 'customer'
+            : (requestedSessionKind || defaultSessionKind);
         const isInternalTest = sessionKind === 'internal-test';
         const defaultSource = isInternalTest ? 'mcp-internal-test' : ((offeringSlug !== 'mcp' && allowedTools !== undefined) ? offeringSlug : (isSpt ? 'spt' : ''));
-        const rawSource = (req.headers['x-fodda-source'] as string) || (req.query.source as string) || '';
+        const requestedSource = String((req.headers['x-fodda-source'] as string) || (req.query.source as string) || '').trim();
+        const PRIVILEGED_SOURCES = new Set(['onboarding', 'mcp_conversational', 'mcp-internal-test', 'spt']);
+        const rawSource = (!isInternalAuth && PRIVILEGED_SOURCES.has(requestedSource.toLowerCase())) ? '' : requestedSource;
         const userAgent = (req.headers['user-agent'] || '').toString().toLowerCase();
         const isChatGptUa = userAgent.includes('chatgpt') || userAgent.includes('chatgpt-user') || userAgent.includes('openai');
         const isClaudeUa = userAgent.includes('claude') || userAgent.includes('anthropic');
         const source = isInternalTest ? 'mcp-internal-test' : (rawSource || (isChatGptUa ? 'chatgpt' : (isClaudeUa ? 'claude' : defaultSource)));
+        const jsonRpcId = (req.body && typeof req.body === 'object' && 'id' in req.body) ? (req.body as any).id : null;
+
+        // Per-credential rate limit (per instance). Internal service traffic is exempt.
+        if (apiKey && !isInternalAuth) {
+            const rl = rateLimitHit(`key:${hashCredential(apiKey)}`, MCP_RATE_LIMIT_PER_MINUTE);
+            if (rl.limited) {
+                res.setHeader('Retry-After', String(rl.retryAfterSec));
+                return res.status(429).json({
+                    jsonrpc: '2.0',
+                    id: jsonRpcId,
+                    error: { code: -32029, message: `Too many requests. Retry in ${rl.retryAfterSec}s.` },
+                });
+            }
+        }
+
+        // A client-supplied key must be a real key. Keys this server resolved itself (OAuth,
+        // /c/<token>) came from the API, and internal callers are trusted. Cached by key hash
+        // (valid 5 min / invalid 1 min); fails open only when the API is unreachable.
+        const keyNeedsUpstreamCheck = !!apiKey && !isSpt && !isInternalAuth
+            && apiKey !== resolvedOAuthKey && apiKey !== resolvedApiKey;
+        if (keyNeedsUpstreamCheck && process.env.MCP_SKIP_KEY_VALIDATION !== 'true') {
+            const verdict = await checkApiKey(apiKey, (m, p, k, u) => foddaRequest(m as 'GET', p, k, u));
+            if (verdict === 'invalid') {
+                return sendAuth401(res, {
+                    offeringSlug,
+                    message: 'API key not recognized. Get your key or connection URL at https://app.fodda.ai, or connect via OAuth.',
+                    invalidToken: true,
+                    id: jsonRpcId,
+                });
+            }
+        }
 
         if (sessionId && transports.has(sessionId)) {
             const existingKey = sessionApiKeys.get(sessionId);
@@ -1376,7 +1430,8 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
                     undefined,
                     effectiveAllowedTools,
                     effectiveSessionSource,
-                    effectiveClientSlug
+                    effectiveClientSlug,
+                    identityTrusted && effectiveUserId === userId
                 );
 
                 transport = new StreamableHTTPServerTransport({
@@ -1460,7 +1515,7 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
                     ? (((m: any, p: any, _k: any, u: any, b?: any, r?: any, _s?: any, sptArg?: any) => foddaRequest(m, p, sptArg ? '' : internalKey, u, b, r, isInternalTest ? 'mcp-internal-test' : 'spt', sptArg, clientSlug || undefined)) as typeof foddaRequest)
                     : (((m: any, p: any, k: any, u: any, b?: any, r?: any) => foddaRequest(m, p, k, u, b, r, source || undefined, undefined, clientSlug || undefined)) as typeof foddaRequest);
                 const effectiveSessionSource = source || clientSlug || declaredClientSlug || undefined;
-                const server = await createServer(apiKey, userId, boundFoddaRequest, waverunnerRequest, storeWidget, getServiceUrl, entryId, sptInfo ?? undefined, allowedTools, effectiveSessionSource, clientSlug || declaredClientSlug || undefined);
+                const server = await createServer(apiKey, userId, boundFoddaRequest, waverunnerRequest, storeWidget, getServiceUrl, entryId, sptInfo ?? undefined, allowedTools, effectiveSessionSource, clientSlug || declaredClientSlug || undefined, identityTrusted);
                 transport = new StreamableHTTPServerTransport({
                     sessionIdGenerator: () => crypto.randomUUID(),
                     onsessioninitialized: (sid) => {
@@ -1534,7 +1589,7 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
                     ? (((m: any, p: any, _k: any, u: any, b?: any, r?: any, _s?: any, sptArg?: any) => foddaRequest(m, p, sptArg ? '' : internalKey, u, b, r, isInternalTest ? 'mcp-internal-test' : 'spt', sptArg, clientSlug || undefined)) as typeof foddaRequest)
                     : (((m: any, p: any, k: any, u: any, b?: any, r?: any) => foddaRequest(m, p, k, u, b, r, source || undefined, undefined, clientSlug || undefined)) as typeof foddaRequest);
                 const effectiveSessionSource = source || clientSlug || declaredClientSlug || undefined;
-                const server = await createServer(apiKey, userId, boundFoddaRequest, waverunnerRequest, storeWidget, getServiceUrl, entryId, sptInfo ?? undefined, allowedTools, effectiveSessionSource, clientSlug || declaredClientSlug || undefined);
+                const server = await createServer(apiKey, userId, boundFoddaRequest, waverunnerRequest, storeWidget, getServiceUrl, entryId, sptInfo ?? undefined, allowedTools, effectiveSessionSource, clientSlug || declaredClientSlug || undefined, identityTrusted);
                 transport = new StreamableHTTPServerTransport();
                 await server.connect(transport as any);
             }

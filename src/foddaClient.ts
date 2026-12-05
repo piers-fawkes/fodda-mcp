@@ -132,7 +132,10 @@ export async function foddaRequest(
         if (userId.includes('@')) {
             headers['X-User-Email'] = userId;
         }
-    } else if (body && typeof body === 'object') {
+    } else if (!apiKey && !spt && body && typeof body === 'object') {
+        // Pre-auth onboarding only (no key yet): the declared email is who is signing up.
+        // Never promote a body field to the caller's identity on a keyed request — a tool arg
+        // like expertEmail would otherwise let one account act as another user upstream.
         const declaredEmail = body.email || body.userEmail || body.expertEmail;
         if (declaredEmail && typeof declaredEmail === 'string' && declaredEmail.includes('@')) {
             headers['X-User-Id'] = declaredEmail;

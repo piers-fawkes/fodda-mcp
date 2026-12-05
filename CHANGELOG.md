@@ -5,6 +5,24 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.164] - 2026-12-05
+
+### Security
+- **Transport hardening (security bake #3):**
+  - Client-supplied API keys are confirmed upstream once per key (non-billable `GET /v1/account`, cached by key hash: valid 5 min / rejected 1 min). Unrecognised keys get `401 invalid_token`; an unreachable API fails open. `MCP_SKIP_KEY_VALIDATION=true` disables the check for local testing.
+  - Per-credential rate limit on MCP transport paths (`MCP_RATE_LIMIT_PER_MINUTE`, default 240; internal callers exempt) → `429` + `Retry-After`.
+  - Session identity is now *trusted* only when the server resolved it (OAuth, `/c/` connection token, internal caller, or onboarding provisioning). Header- or query-asserted identities stay attribution-only and no longer unlock per-user profile data; the Context Card is fetched only for the session's own trusted identity and ignores tool-supplied `userId`.
+  - Behaviour-changing `X-Fodda-Session-Kind` / `X-Fodda-Source` values are honoured only from internal callers.
+  - Keyed requests no longer promote request-body emails to the upstream caller identity (pre-auth onboarding unchanged).
+  - OAuth resolution cache: Firestore `mcp_oauth_tokens` docs are now encrypted with a key derived from the bearer token (no raw API keys at rest; legacy docs are scrubbed on read), and the cache TTL is capped at 1h and at the token's own `exp`.
+  - `/c/:token` lookups validate the token shape and URL-encode it, and don't follow redirects. A dedicated `MCP_TOKEN_RESOLVE_SECRET` is preferred when set — set it only after the Website accepts it.
+  - `send_feedback`: Slack text is escaped, a declared email is labelled as a claim, and emails carry a key fingerprint instead of a key prefix. Numeric widget fields are coerced and escaped.
+- Companion briefs filed: API `briefs/security-bake-3-hotfixes.md`, Website `briefs/security-bake-3-website.md`.
+
+### Verification
+- `npx tsx src/test_security_bake_3.ts` → `PASS test_security_bake_3 (31 assertions)`.
+- Regression: `session_credential_binding`, `identity_gap`, `local_list_graphs`, `onboarding_preauth_handshake` (38/0), `skill_hmac`, `dcr_and_legacy_deprecation`, `help_and_tool_guide` pass. `on_request_caller_identity` and `onboarding_consent_and_errors` (30/10) fail identically on unmodified `b62dfe4` (pre-existing).
+
 ## [Unreleased] - 2026-12-04
 
 ### Changed
