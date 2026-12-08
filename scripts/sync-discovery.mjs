@@ -28,15 +28,15 @@ const ROOT = path.resolve(path.dirname(__filename), '..');
 // ─────────────────────────────────────────────────────────────────────────────
 
 const CANONICAL_DESCRIPTION =
-  "Expert-curated knowledge, brand, research, and earnings intelligence for AI agents. " +
-  "56 tools across 220+ named-expert graphs: consult agentic Human Agents (real experts' digital twins), " +
-  "track brands, run deep research, and query earnings-call intelligence. " +
-  "Pay per task with no subscription required.";
+  "Fodda is a context and intelligence layer for AI applications and agents. " +
+  "It provides expert-curated knowledge graphs, earnings and brand intelligence, research, " +
+  "expert perspectives and live institutional data through one REST API and one remote MCP server, " +
+  "with source-backed outputs designed for research, strategy and enterprise AI workflows.";
 
 // MCP Registry enforces ≤100 chars on body.description.
-// This is the truncated version derived from the canonical.
+// Durable, count-free summary derived from the canonical description (99 chars).
 const REGISTRY_DESCRIPTION =
-  "Expert-curated knowledge, brand, research & earnings intelligence — 56 tools, 220+ graphs.";
+  "Expert-curated knowledge graphs, earnings & brand intelligence, and live institutional data for AI.";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // § Helpers
