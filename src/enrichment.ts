@@ -333,14 +333,33 @@ export function resolveItemDate(item: any, now?: number): { isoDate?: string; mo
     return result;
 }
 
+const LOW_AUTHORITY_EVIDENCE_DOMAINS = new Set([
+    'disneytouristblog.com',
+    'wdwnt.com',
+    'insidethemagic.net',
+    'blogmickey.com',
+    'allears.net',
+]);
+
+function isLowAuthorityEvidenceItem(item: any): boolean {
+    const rawUrl = String(item?.source_url || item?.sourceUrl || item?.url || item?.link || '').trim();
+    if (!rawUrl) return false;
+    try {
+        const host = new URL(rawUrl).hostname.replace(/^www\./, '').toLowerCase();
+        return LOW_AUTHORITY_EVIDENCE_DOMAINS.has(host);
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Enrich evidence items with pre-formatted markdown citations and editorial roles.
  * Models are much more likely to pass through a ready-made link than construct one.
  */
 export function enrichEvidence(items: any[], opts: { sortByRecency?: boolean; now?: number } = {}): any[] {
     if (!Array.isArray(items)) return items;
-    // Voices get their own path — do not merge into evidence[]
-    const articleItems = items.filter(item => !isVoiceItem(item));
+    // Voices get their own path — do not merge into evidence[]; drop low-authority fan blogs
+    const articleItems = items.filter(item => !isVoiceItem(item) && !isLowAuthorityEvidenceItem(item));
     // Preserve the API's relevance order by default — evidence items carry no
     // per-item score, so input array order IS the relevance signal. Sorting by
     // recency here discarded it and surfaced newest-but-off-topic items. Opt-in only.
@@ -365,6 +384,14 @@ export function enrichEvidence(items: any[], opts: { sortByRecency?: boolean; no
         if (mappedRole) cleanItem.role = mappedRole;
 
         const url = (cleanItem.source_url || cleanItem.sourceUrl || cleanItem.url || cleanItem.link || '').trim() || undefined;
+        // Flag evergreen URL-path year mismatches (e.g. /2023/10/roundel with 2026 publishedAt)
+        if (url && resolvedDate.isoDate) {
+            const urlYearMatch = url.match(/\/(202[0-4])\//);
+            const pubYearMatch = resolvedDate.isoDate.match(/^(202[5-9])/);
+            if (urlYearMatch && pubYearMatch) {
+                cleanItem.evergreen_url_note = `Evergreen URL path (${urlYearMatch[1]}) updated in ${pubYearMatch[1]}; verify date or prefer newer trade reporting when citing.`;
+            }
+        }
         const rawPubName = cleanItem.publication?.trim() || cleanItem.sourceName?.trim() || (url ? extractCleanDomain(url) : 'Source');
         // Clean RSS feed labels (e.g. "Fast Casual | Latest Media" -> "Fast Casual", "NYT > Top Stories" -> "NYT")
         let cleanPub = rawPubName.split('|')[0].trim().split('>')[0].trim().split(' - ')[0].trim().split(':')[0].trim();

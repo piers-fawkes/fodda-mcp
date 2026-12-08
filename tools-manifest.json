@@ -73,7 +73,7 @@
         "chatgpt",
         "claude"
       ],
-      "description": "Polling and retrieval layer for deep research jobs: checks execution status and retrieves the completed research briefing report. Call after initiating deep_research_topic—poll every 10 seconds until status transitions to COMPLETE or FAILED. Sibling routing: Use check_research_status for deep_research_topic jobs; use check_deliverable_status for analyst documents; use check_supplemental_status for supplemental data queries. Returns execution status (IN_PROGRESS, COMPLETE, FAILED), completion percentage, and the full Markdown briefing report upon completion."
+      "description": "Polling and retrieval layer for deep research jobs and recent app.fodda.ai answers (24h retention): checks execution status of deep_research_topic jobs, lists recent app.fodda.ai answers when view=\"recent_answers\" or job_id is omitted, or fetches a specific app answer by its ans_<8hex> ID (or 8-char hex prefix). Sibling routing: Use check_research_status for deep_research_topic jobs and recent app answers; use check_deliverable_status for analyst documents; use check_supplemental_status for supplemental data queries."
     },
     {
       "name": "check_supplemental_status",

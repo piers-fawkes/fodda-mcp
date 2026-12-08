@@ -8574,12 +8574,34 @@ export async function createServer(
     // --- check_research_status ---
     server.tool(
         'check_research_status',
-        'Polling and retrieval layer for deep research jobs: checks execution status and retrieves the completed research briefing report. Call after initiating deep_research_topic—poll every 10 seconds until status transitions to COMPLETE or FAILED. Sibling routing: Use check_research_status for deep_research_topic jobs; use check_deliverable_status for analyst documents; use check_supplemental_status for supplemental data queries. Returns execution status (IN_PROGRESS, COMPLETE, FAILED), completion percentage, and the full Markdown briefing report upon completion.',
+        'Polling and retrieval layer for deep research jobs and recent app.fodda.ai answers (24h retention): checks execution status of deep_research_topic jobs, lists recent app.fodda.ai answers when view="recent_answers" or job_id is omitted, or fetches a specific app answer by its ans_<8hex> ID (or 8-char hex prefix). Sibling routing: Use check_research_status for deep_research_topic jobs and recent app answers; use check_deliverable_status for analyst documents; use check_supplemental_status for supplemental data queries.',
         {
-            job_id: z.string().describe('The Job ID returned by deep_research_topic, consult_analyst, or consult_human_agent'),
+            job_id: z.string().optional().describe('The Job ID returned by deep_research_topic/consult_*, or an app.fodda.ai answer ID (ans_<8hex> or 8-char hex). Omit (or set view="recent_answers") to list recent 24h app.fodda.ai answers.'),
+            view: z.enum(['job', 'recent_answers']).optional().describe('Set "recent_answers" to list recent 24h answers from app.fodda.ai; defaults to "job" when job_id is provided.'),
+            limit: z.number().optional().describe('Max recent answers to list when view="recent_answers" (default 10, max 20).'),
         },
-        { title: 'Check Research Status', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        async ({ job_id }) => {
+        { title: 'Check Research Status & Recent Answers', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        async ({ job_id, view, limit }) => {
+            if (view === 'recent_answers' || !job_id || !job_id.trim()) {
+                try {
+                    const safeLimit = Math.min(Math.max(limit || 10, 1), 20);
+                    const data = await foddaRequest('GET', `/v1/research/answers?limit=${safeLimit}`, apiKey, userId);
+                    return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+                } catch (err: any) {
+                    return await handleAccessError(err, 'check_research_status', userId, apiKey, sessionSource);
+                }
+            }
+
+            const trimmedId = job_id.trim();
+            if (/^ans_[a-f0-9]{8,16}$/i.test(trimmedId) || /^[a-f0-9]{8}$/i.test(trimmedId)) {
+                try {
+                    const data = await foddaRequest('GET', `/v1/research/answers/${encodeURIComponent(trimmedId)}`, apiKey, userId);
+                    return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+                } catch (err: any) {
+                    return await handleAccessError(err, 'check_research_status', userId, apiKey, sessionSource);
+                }
+            }
+
             const startTime = Date.now();
             const MAX_WAIT_MS = 28000;
             const POLL_INTERVAL_MS = 1500;
