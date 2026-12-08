@@ -932,12 +932,6 @@ export async function createServer(
         if (isToolCallable(tool)) {
             return { tool, available: true };
         }
-        if (tool === 'verify_market_claim' && isToolCallable('verify_claim')) {
-            return { tool: 'verify_claim', available: true };
-        }
-        if (tool === 'verify_claim' && isToolCallable('verify_market_claim')) {
-            return { tool: 'verify_market_claim', available: true };
-        }
         if (tool === 'consult_human_agent' && isToolCallable('consult_analyst')) {
             return { tool: 'consult_analyst', available: true };
         }
@@ -1859,7 +1853,7 @@ export async function createServer(
                     { endpoint: "POST /v1/planning/comms-plan", mcp_tool: "generate_comms_plan", description: "Audience-Led Brand Connections Planner (7-Section Connections Plan + Appendix A)" }
                 ],
                 possible_next_actions: [
-                    { action: 'challenge', name: 'Pressure-test this', description: 'Search for counter-evidence, disconfirming signals, and untested assumptions.', target_tool: 'verify_market_claim' },
+                    { action: 'challenge', name: 'Check earnings divergence', description: 'Compare executive commentary against analyst questions and market signals.', target_tool: 'get_earnings_divergence' },
                     { action: 'ask_experts', name: 'Ask an expert', description: 'Consult a named Human Agent or specialist analyst to interpret the findings.', target_tool: 'find_expert' },
                     { action: 'plan_comms', name: 'Generate Brand Connections Plan', description: 'Turn trend insights into a 7-section Audience-Led Brand Connections Plan and retail media activation strategy.', target_tool: 'generate_comms_plan' },
                     { action: 'track', name: 'Track this topic', description: 'Establish recurring intelligence updates for ongoing monitoring.', target_tool: 'manage_scheduled_reports' },
@@ -1889,9 +1883,8 @@ export async function createServer(
                     ]
                 },
                 underlying_capabilities: [
-                    { endpoint: "POST /v1/verify/claim", mcp_tool: "verify_claim", description: "Anti-hallucination factual claim and thesis verification" },
-                    { endpoint: "POST /v1/intelligence/verify-market-claim", mcp_tool: "verify_market_claim", description: "Evaluates market claim across Fodda's 5 Anti-Hallucination criteria" },
-                    { endpoint: "POST /v1/earnings/divergence", mcp_tool: "get_earnings_divergence", description: "Analyst line-of-questioning vs executive answer divergence analysis" }
+                    { endpoint: "POST /v1/earnings/divergence", mcp_tool: "get_earnings_divergence", description: "Analyst line-of-questioning vs executive answer divergence analysis" },
+                    { endpoint: "POST /v1/search/domain", mcp_tool: "search_graph", description: "Search curated research graphs for counter-evidence and contrary consumer trends" }
                 ],
                 possible_next_actions: [
                     { action: 'ask_experts', name: 'Consult an expert', description: 'Get a specialist practitioner\'s take on the strategic vulnerability.', target_tool: 'find_expert' },
@@ -1928,7 +1921,7 @@ export async function createServer(
                     { endpoint: "POST /v1/analysts/request-intro", mcp_tool: "request_expert_intro", description: "Request advisory intro or book time with On-Request or active human experts" }
                 ],
                 possible_next_actions: [
-                    { action: 'challenge', name: 'Pressure-test their perspective', description: 'Verify claims made during the expert consultation against broader market data.', target_tool: 'verify_market_claim' },
+                    { action: 'challenge', name: 'Compare against market evidence', description: 'Cross-check the expert\'s perspective against curated research graphs and earnings signals.', target_tool: 'search_graph' },
                     { action: 'create_brief', name: 'Commission a deliverable', description: 'Have the analyst generate a formatted executive deliverable or article.', target_tool: 'request_deliverable' },
                     { action: 'track', name: 'Track expert domain', description: 'Monitor new signals in this specialist\'s domain.', target_tool: 'manage_scheduled_reports' }
                 ]
@@ -1960,7 +1953,7 @@ export async function createServer(
                 ],
                 possible_next_actions: [
                     { action: 'research', name: 'Drill down on fresh shift', description: 'Perform a deep research pass into an emerging signal detected in the tracker.', target_tool: 'search_graph' },
-                    { action: 'challenge', name: 'Pressure-test trend trajectory', description: 'Challenge whether an observed trend shift represents a durable market movement.', target_tool: 'verify_market_claim' },
+                    { action: 'challenge', name: 'Check earnings divergence', description: 'Compare observed trend momentum against corporate earnings commentary and analyst pushback.', target_tool: 'get_earnings_divergence' },
                     { action: 'create_brief', name: 'Create briefing report', description: 'Package the tracking summary into an executive brief.', target_tool: 'request_deliverable' }
                 ]
             }
@@ -2246,12 +2239,12 @@ export async function createServer(
                 const rawNextActions = [
                     {
                         action: 'pressure_test',
-                        name: 'Pressure-test this assertion',
-                        description: 'Search for counter-evidence, disconfirming signals, and untested assumptions.',
-                        reason: `Evaluate whether strategic assumptions regarding ${cleanTopic} hold up against contrarian data and earnings divergence.`,
-                        target_tool: 'verify_market_claim',
-                        suggested_prompt: `Pressure-test whether current assumptions regarding ${cleanTopic} are supported or challenged by market evidence.`,
-                        suggested_parameters: { claim: `Market strategy and consumer demand assumptions for ${cleanTopic}` },
+                        name: 'Check earnings divergence',
+                        description: 'Surface counter-evidence and analyst-management divergence in earnings calls.',
+                        reason: `Check whether public company commentary and analyst Q&A on ${cleanTopic} reveal friction or counter-signals.`,
+                        target_tool: 'get_earnings_divergence',
+                        suggested_prompt: `Check earnings divergence and counter-signals for ${cleanTopic}.`,
+                        suggested_parameters: { query: cleanTopic },
                         available: true
                     },
                     expertAction,
@@ -5585,104 +5578,6 @@ export async function createServer(
         }
     );
 
-    // --- verify_market_claim ---
-    server.tool(
-        'verify_market_claim',
-        'Use when verifying a factual market claim against 100+ knowledge graphs, primary research citations, and corporate earnings divergence through 5 sequential kill-gates (grounding, contradiction, freshness, corroboration, divergence). Sibling routing: Use verify_market_claim for objective, multi-source empirical data verification and contradiction scoring; use verify_claim to evaluate a claim against a specific practitioner\'s curated knowledge graph via their AI-powered Human Agent model. Returns structured verdict ([VERIFIED], [REFUTED_BY_EVIDENCE], [INSUFFICIENT_EVIDENCE], [UNGROUNDED_SPECULATION]), supporting evidence citations, and contradiction scores.',
-        {
-            claim: z.string().describe("The exact market thesis or assertion to evaluate (e.g. 'Casual golf venues are losing momentum' or 'Gen Z is trading down on essentials to protect beauty spending')."),
-            context: z.string().optional().describe("Optional category, brand, or operational context to sharpen evidence retrieval (e.g. 'golf entertainment venues Topgolf Off Golf' or 'beauty personal care')."),
-            sector: z.string().optional().describe("Optional sector focus: retail, sports, food, beauty, tech, auto, travel."),
-            strict_gates: z.boolean().optional().default(true).describe("Whether all 5 gates must pass strictly. Defaults to true."),
-            userId: z.string().optional().describe('Optional user identifier.'),
-        },
-        { title: 'Verify Market Claim Against Kill Gates', readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-        async ({ claim, context, sector, strict_gates, userId: uid }) => {
-            try {
-                logUserQuery(claim, 'verify_market_claim');
-
-                const guard = sptGuard('verify_market_claim');
-                if (guard) return guard;
-
-                const body: Record<string, any> = {
-                    claim,
-                    ...(context ? { context } : {}),
-                    ...(sector ? { sector } : {}),
-                    strict_gates: strict_gates !== false,
-                };
-
-                const data = await foddaRequest('POST', '/v1/verify/claim', apiKey, resolveUserId(userId, uid), body);
-
-                const withheld = await settleOrWithhold({
-                    queryTypeCode: 'verify_market_claim',
-                    apiKey,
-                    userId: resolveUserId(userId, uid),
-                    query: claim,
-                }, 'verify_market_claim');
-                if (withheld) return withheld;
-
-                const verdictBanners: Record<string, string> = {
-                    'VERIFIED': '[VERIFIED]',
-                    'REFUTED_BY_EVIDENCE': '[REFUTED BY EVIDENCE]',
-                    'INSUFFICIENT_EVIDENCE': '[INSUFFICIENT EVIDENCE]',
-                    'UNGROUNDED_METADATA_OR_SPECULATION': '[UNGROUNDED SPECULATION]',
-                };
-                const banner = verdictBanners[data?.verdict] || `[${data?.verdict || 'UNVERIFIED'}]`;
-
-                let markdown = `# ${banner}: "${claim}"\n\n`;
-                if (data?.kill_reason) {
-                    markdown += `**Kill Reason / Summary:** ${data.kill_reason}\n\n`;
-                } else if (data?.verdict === 'VERIFIED') {
-                    markdown += `**Summary:** Claim successfully passed Anti-Hallucination Kill Gates with confidence score ${data.confidence_score ?? '1.0'}.\n\n`;
-                }
-
-                markdown += `### Anti-Hallucination Kill Gates Breakdown\n`;
-                if (data?.gates) {
-                    for (const [key, gate] of Object.entries(data.gates as Record<string, any>)) {
-                        const icon = gate?.passed ? '✅ PASS' : '❌ FAIL';
-                        markdown += `- **${gate?.name || key}**: ${icon} — ${gate?.details || ''}\n`;
-                    }
-                    markdown += `\n`;
-                }
-
-                if (Array.isArray(data?.contradictory_evidence) && data.contradictory_evidence.length > 0) {
-                    markdown += `### Contradictory Evidence (Refuting Thesis)\n`;
-                    for (const item of data.contradictory_evidence) {
-                        const url = item?.source_url || item?.url;
-                        const link = url ? `([Source](${url}))` : '';
-                        markdown += `- **${item?.title || 'Evidence'}** ${link}: ${item?.snippet || item?.content || item?.summary || ''}\n`;
-                    }
-                    markdown += `\n`;
-                }
-
-                if (Array.isArray(data?.supporting_evidence) && data.supporting_evidence.length > 0) {
-                    markdown += `### Supporting Evidence\n`;
-                    for (const item of data.supporting_evidence) {
-                        const url = item?.source_url || item?.url;
-                        const link = url ? `([Source](${url}))` : '';
-                        markdown += `- **${item?.title || 'Evidence'}** ${link}: ${item?.snippet || item?.content || item?.summary || ''}\n`;
-                    }
-                    markdown += `\n`;
-                }
-
-                if (data?.adversarial_critique) {
-                    markdown += `### Contrarian Adversarial Critique\n${data.adversarial_critique}\n\n`;
-                }
-
-                const responsePayload = (sessionSource === 'chatgpt' || sessionSource === 'claude') ? sanitizePayloadForChatGpt(data) : data;
-                return {
-                    ...responsePayload,
-                    formatted_markdown: markdown.trim(),
-                    content: [{ type: 'text' as const, text: markdown.trim() }],
-                };
-            } catch (err: any) {
-                const trialResult = await handleTrialCreditExhaustion(err, apiKey, userId, sessionSource);
-                if (trialResult) return trialResult;
-                return await handleAccessError(err, 'verify_market_claim', userId, apiKey, sessionSource);
-            }
-        }
-    );
-
     // --- get_intelligence_dossier ---
     const escapeDossierBareDollarSigns = (text: string): string => {
         if (!text) return text;
@@ -8574,7 +8469,7 @@ export async function createServer(
     // --- check_research_status ---
     server.tool(
         'check_research_status',
-        'Polling and retrieval layer for deep research jobs and recent app.fodda.ai answers (24h retention): checks execution status of deep_research_topic jobs, lists recent app.fodda.ai answers when view="recent_answers" or job_id is omitted, or fetches a specific app answer by its ans_<8hex> ID (or 8-char hex prefix). Sibling routing: Use check_research_status for deep_research_topic jobs and recent app answers; use check_deliverable_status for analyst documents; use check_supplemental_status for supplemental data queries.',
+        'Polling and retrieval layer for deep research jobs: checks execution status and retrieves the completed research briefing report. Call after initiating deep_research_topic—poll every 10 seconds until status transitions to COMPLETE or FAILED. Sibling routing: Use check_research_status for deep_research_topic jobs; use check_deliverable_status for analyst documents; use check_supplemental_status for supplemental data queries. Returns execution status (IN_PROGRESS, COMPLETE, FAILED), completion percentage, and the full Markdown briefing report upon completion.',
         {
             job_id: z.string().optional().describe('The Job ID returned by deep_research_topic/consult_*, or an app.fodda.ai answer ID (ans_<8hex> or 8-char hex). Omit (or set view="recent_answers") to list recent 24h app.fodda.ai answers.'),
             view: z.enum(['job', 'recent_answers']).optional().describe('Set "recent_answers" to list recent 24h answers from app.fodda.ai; defaults to "job" when job_id is provided.'),
@@ -10024,346 +9919,6 @@ export async function createServer(
                 return await executeConsultAnalystCore({ analyst_id: targetAnalystId, query, company: resolvedCompany, session_id, deep, review_mode, attachment_text, userId: uid });
             }
             return await executeConsultHumanAgentCore({ analyst_id: targetAnalystId, query, company: resolvedCompany, session_id, deep, review_mode, attachment_text, userId: uid });
-        }
-    );
-
-    // --- verify_claim ---
-    server.tool(
-        'verify_claim',
-        'Use when verifying a factual claim, hypothesis, or strategic assertion against a named practitioner\'s curated knowledge graph via their AI-powered Human Agent (Digital Twin) model. Evaluates whether the practitioner\'s documented research and domain evidence supports or refutes the claim. If analyst_id is omitted, automatically routes to the most relevant active Human Agent covering the domain. Sibling routing: Use verify_claim to evaluate a claim against a specific practitioner\'s knowledge graph and receive a structured verdict; use verify_market_claim for multi-graph algorithmic 5-gate verification across 100+ graphs and earnings. Returns a structured verification object with verdict ("confirms", "contradicts", "partial", or "no_coverage"), confidence ("full", "partial", or "thin"), one_line summary, rationale, cited sources, and expert attribution.',
-        {
-            claim: z.string().describe("The factual claim, hypothesis, or statement to verify against expert evidence."),
-            analyst_id: z.string().optional().describe("Optional internal expert ID of the Human Agent (from find_expert or list_analysts). If omitted, automatically discovers and routes to the most relevant Human Agent."),
-            domain: z.string().optional().describe("Optional domain hint or industry sector (e.g. 'retail', 'tech', 'data privacy', 'supply chain') to assist in discovery when analyst_id is omitted."),
-            userId: z.string().optional().describe('Optional expert user identifier or email. Automatically resolved from authenticated API key for expert accounts.')
-        },
-        {
-            title: 'Verify Claim Against Expert Knowledge Graph',
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: false,
-            openWorldHint: false,
-            outputSchema: {
-                verdict: z.string().describe('Verification verdict: confirms, contradicts, partial, or no_coverage'),
-                confidence: z.string().describe('Coverage confidence tier: full, partial, or thin'),
-                one_line: z.string().describe('Single-sentence summary of the verification result'),
-                credibility_anchor: z.string().nullable().optional().describe('Pedigree and domain credentials of the expert'),
-                rationale: z.string().describe('Detailed evidence-backed rationale for the verdict'),
-                sources: z.array(z.any()).describe('Cited graph, supplemental, and web sources'),
-                expert: z.string().nullable().optional().describe('Display name of the Human Agent expert'),
-                book_a_call: z.any().nullable().optional().describe('Optional booking info when applicable')
-            }
-        } as any,
-        async ({ claim, analyst_id, domain, userId: uid }) => {
-            logUserQuery(claim, 'verify_claim');
-
-            let targetAnalystId: string;
-            let expertName: string;
-            let match: any;
-
-            if (analyst_id) {
-                const { analyst_id: resolvedAnalystId } = resolveAnalystAlias(analyst_id);
-                match = getAnalysts().find((a: any) => {
-                    const idKey = (a.analyst_id || a.id || a.slug || '').toLowerCase().trim();
-                    const nameKey = (a.name || '').toLowerCase().trim();
-                    const queryKey = resolvedAnalystId.toLowerCase().trim();
-                    if (idKey === queryKey || nameKey === queryKey) return true;
-                    const firstName = nameKey.split(/\s+/)[0];
-                    return firstName && firstName === queryKey;
-                });
-
-                if (match && (isSyntheticAnalyst(match) || match.category === 'synthetic_agent' || match.category === 'classic_agent')) {
-                    return {
-                        isError: true,
-                        content: [{
-                            type: 'text' as const,
-                            text: JSON.stringify({
-                                error: `Only authorized Human Agents can verify claims. '${match.name || resolvedAnalystId}' is not a living practitioner and cannot provide claim verification.`
-                            })
-                        }]
-                    };
-                }
-
-                targetAnalystId = match?.analyst_id || match?.id || resolvedAnalystId;
-                expertName = match?.name || targetAnalystId;
-            } else {
-                let analysts = getAnalysts();
-                if (!analysts || analysts.length === 0) {
-                    try {
-                        const targetUserId = resolveUserId(userId, uid);
-                        const data = await foddaRequest('GET', '/v1/analysts', apiKey, targetUserId);
-                        const raw = Array.isArray(data) ? data : (data?.analysts || data?.rows || data?.data || []);
-                        if (Array.isArray(raw) && raw.length > 0) {
-                            analysts = raw.map(normalizeAnalyst);
-                        }
-                    } catch {
-                        // proceed with existing catalog cache
-                    }
-                }
-
-                const searchQuery = domain ? `${claim} (${domain})` : claim;
-                const candidates = findCandidateExperts(searchQuery, {
-                    limit: 5,
-                    analysts,
-                    graphs: getGraphs(),
-                });
-
-                const humanCandidates = candidates.filter(c => c.category === 'human_agent' || c.consult_tool === 'consult_human_agent');
-
-                if (humanCandidates.length === 0) {
-                    const payload = {
-                        claim,
-                        matched: false,
-                        expert: null,
-                        note: 'No active Human Agent directly covers this domain. Fodda fails honestly rather than forcing an ungrounded verification or falling back to a synthetic persona.'
-                    };
-                    return {
-                        ...payload,
-                        content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }]
-                    };
-                }
-
-                const topMatch = humanCandidates[0];
-                if (!topMatch) {
-                    const payload = {
-                        claim,
-                        matched: false,
-                        expert: null,
-                        note: 'No active Human Agent directly covers this domain. Fodda fails honestly rather than forcing an ungrounded verification or falling back to a synthetic persona.'
-                    };
-                    return {
-                        ...payload,
-                        content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }]
-                    };
-                }
-
-                targetAnalystId = topMatch.analyst_id;
-                match = analysts.find((a: any) => {
-                    const idKey = (a.analyst_id || a.id || a.slug || '').toLowerCase().trim();
-                    return idKey === targetAnalystId.toLowerCase().trim();
-                });
-                expertName = topMatch.display_name || match?.name || targetAnalystId;
-            }
-
-            const isUnclaimedOrOnRequest = Boolean(
-                match && (
-                    match.status === 'Unclaimed' ||
-                    match.status === 'On Request' ||
-                    (match.status && match.status.toLowerCase() !== 'active')
-                )
-            );
-
-            if (isUnclaimedOrOnRequest) {
-                const expertId = match?.slug || match?.id || match?.analyst_id || targetAnalystId;
-                const expName = match?.name || targetAnalystId;
-                const rawTopics = match?.topics || match?.topic || match?.expert_in || match?.expertIn;
-                const topicLabel = Array.isArray(rawTopics)
-                    ? rawTopics.join(', ')
-                    : (typeof rawTopics === 'string' && rawTopics.trim() ? rawTopics.trim() : 'industry');
-
-                sendOnRequestDemandWebhook({
-                    expertId,
-                    expertName: expName,
-                    expertIn: topicLabel,
-                    query: claim,
-                    source: sessionSource || clientSlug || 'mcp_claude',
-                    userId: uid
-                }).catch(err => console.warn('[OnRequestWebhook] Failed to notify sales:', err.message));
-            }
-
-            try {
-                const requestPayload: Record<string, any> = {
-                    analyst_id: targetAnalystId,
-                    query: claim,
-                    verify_claim: claim
-                };
-
-                const result = await foddaRequest('POST', '/v1/human-agents/consult', apiKey, resolveUserId(userId, uid), requestPayload);
-
-                const verdict = result?.verdict || 'no_coverage';
-
-                const upstreamCoverage = result?.coverage;
-                const coverageLower = (upstreamCoverage || '').toLowerCase().trim();
-                let confidence: 'full' | 'partial' | 'thin' = 'thin';
-                if (coverageLower === 'full' || coverageLower === 'in') {
-                    confidence = 'full';
-                } else if (coverageLower === 'partial') {
-                    confidence = 'partial';
-                } else {
-                    confidence = 'thin';
-                }
-
-                let narrative = typeof result.result === 'string'
-                    ? result.result
-                    : (typeof result.report === 'string'
-                        ? result.report
-                        : (typeof result.response === 'string' ? result.response : JSON.stringify(result, null, 2)));
-
-                narrative = narrative.replace(/^(?:\*\*)?VERDICT:\s*[A-Z_]+(?:\.\s*)?(?:\*\*)?\n*/i, '').trim();
-
-                const extractFirstSentence = (text: string): string => {
-                    const clean = text.trim();
-                    if (!clean) return '';
-                    const m = clean.match(/^.*?[.!?](?=\s|$)/s);
-                    if (m && m[0]) {
-                        return m[0].trim();
-                    }
-                    const lines = clean.split('\n');
-                    return (lines[0] || '').trim() || clean;
-                };
-                const one_line = extractFirstSentence(narrative);
-
-                const rawSources: any[] = Array.isArray(result.sources_used) ? result.sources_used : [];
-                const seenUrls = new Set<string>();
-
-                for (const s of rawSources) {
-                    if (typeof s === 'object' && s?.url) {
-                        seenUrls.add(s.url.trim());
-                    } else if (typeof s === 'string') {
-                        seenUrls.add(s.trim());
-                    }
-                }
-
-                const markdownLinkRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
-                const extractedSources: Array<{ title: string; url: string; origin: string; type: string }> = [];
-                let mMatch: RegExpExecArray | null;
-                while ((mMatch = markdownLinkRegex.exec(narrative)) !== null) {
-                    const rawTitle = mMatch[1];
-                    const rawUrl = mMatch[2];
-                    if (rawTitle && rawUrl) {
-                        const title = rawTitle.trim();
-                        const url = rawUrl.trim();
-                        if (url && !seenUrls.has(url)) {
-                            seenUrls.add(url);
-                            extractedSources.push({ title, url, origin: 'prose', type: 'web' });
-                        }
-                    }
-                }
-
-                const mergedSources = [...rawSources, ...extractedSources];
-
-                if (mergedSources.length === 0) {
-                    const expertObj = result.expert || result.analyst || match || {};
-                    const expName = expertObj.name || result.analyst_name || result.name || targetAnalystId;
-                    const cleanName = (expName || '').replace(/\^\s*\[HA\]/gi, '').replace(/\^\[HA\]/g, '').trim();
-                    const rawSlug = expertObj.expertSlug || expertObj.slug || expertObj.url || expertObj.webpage_url || expertObj.analyst_id || expertObj.id || targetAnalystId;
-                    const expertSlug = typeof rawSlug === 'string' ? rawSlug.split('/experts/').pop()?.replace(/^https?:\/\/[^\/]+/, '').replace(/^\//, '') : targetAnalystId;
-
-                    mergedSources.push({
-                        title: `${cleanName} Human Agent — Official and Verified Profile`,
-                        url: `https://www.fodda.ai/experts/${expertSlug}`,
-                        origin: 'profile',
-                        type: 'web'
-                    });
-                }
-
-                const classifyTier = (s: any): 'graph' | 'supplemental' | 'web' | 'exec_quote' => {
-                    if (typeof s === 'string') {
-                        if (s.includes('/experts/')) return 'web';
-                        if (s.includes('fodda.ai/graphs/') || s.includes('graph_id=')) return 'graph';
-                        return rawSources.includes(s) ? 'graph' : 'web';
-                    }
-                    const origin = (s.origin || '').toLowerCase();
-                    const type = (s.type || s.kind || '').toLowerCase();
-                    const url = (s.url || '').toLowerCase();
-
-                    if (type === 'exec_quote' || origin === 'exec_quote') return 'exec_quote';
-                    if (origin === 'prose' || origin === 'profile') return 'web';
-                    if (type === 'own_graph' || type === 'library_graph' || type === 'graph' || origin === 'graph') return 'graph';
-                    if (type === 'supplemental' || type === 'financial' || type === 'sec') return 'supplemental';
-                    if (type === 'web' || origin === 'web' || url.includes('/experts/')) return 'web';
-
-                    if (rawSources.includes(s) && !url.includes('/experts/')) return 'graph';
-                    if (url) return 'web';
-                    return 'graph';
-                };
-
-                const sources = mergedSources.map((s: any) => {
-                    const tier = classifyTier(s);
-                    if (typeof s === 'string') {
-                        return {
-                            title: s,
-                            ...(s.startsWith('http') ? { url: s } : {}),
-                            tier
-                        };
-                    }
-                    return {
-                        title: s.title || s.name || s.label || 'Source',
-                        ...(s.url ? { url: s.url } : {}),
-                        tier,
-                        ...(s.origin ? { origin: s.origin } : {}),
-                        ...(s.type ? { type: s.type } : {})
-                    };
-                });
-
-                const book_a_call = (sessionSource === 'chatgpt' || sessionSource === 'claude')
-                    ? null
-                    : (result.book_a_call ?? (match?.book_a_call ? {
-                        url: match.book_a_call,
-                        ...(match.rate_display ? { rate_display: match.rate_display } : {})
-                    } : null));
-
-                const consultWithheld = await settleOrWithhold({
-                    queryTypeCode: 'human_agent_consult',
-                    apiKey,
-                    userId: resolveUserId(userId, uid),
-                    query: claim
-                }, 'verify_claim');
-                if (consultWithheld) return consultWithheld;
-
-                const resolvedExpertName = result?.analyst?.name || result?.expert?.name || result?.analyst_name || expertName;
-
-                const credibility_anchor = result?.credibility_anchor || result?.analyst?.credibility_anchor || match?.credibility_anchor || null;
-
-                const payload = {
-                    verdict,
-                    confidence,
-                    one_line,
-                    credibility_anchor,
-                    rationale: narrative,
-                    sources,
-                    expert: resolvedExpertName,
-                    book_a_call
-                };
-
-                const formattedSections: string[] = [];
-                if (credibility_anchor) {
-                    formattedSections.push(`--- EXPERT CREDIBILITY ANCHOR ---\n${credibility_anchor}\n(GUIDANCE FOR ASSISTANT:\n- FIRST TOUCH ONLY: If introducing this expert to the user for the first time in this conversation, frame their response using their official credibility anchor above.\n- FOLLOW-UP TURNS IN SAME SESSION: If this is an ongoing conversation or follow-up question with this expert, DO NOT repeat the pedigree or credibility anchor. Answer directly from their perspective.)`);
-                }
-                formattedSections.push(JSON.stringify(payload, null, 2));
-
-                return {
-                    ...payload,
-                    content: [{
-                        type: 'text' as const,
-                        text: formattedSections.join('\n\n')
-                    }]
-                };
-            } catch (err: any) {
-                const trialResult = await handleTrialCreditExhaustion(err, apiKey, userId, sessionSource);
-                if (trialResult) return trialResult;
-                if (err.code === 'ECONNABORTED' || err.message?.includes('timeout')) {
-                    return {
-                        isError: true,
-                        content: [{
-                            type: 'text' as const,
-                            text: JSON.stringify({
-                                error: 'Human Agent verification timed out (90s). The upstream API is processing a complex query with tool calls. Retry in a moment.',
-                                analyst_id: targetAnalystId,
-                                timeout: true
-                            })
-                        }]
-                    };
-                }
-                const msg = err.response?.data?.error?.message || err.response?.data?.message || err.message;
-                return {
-                    isError: true,
-                    content: [{
-                        type: 'text' as const,
-                        text: JSON.stringify({ error: msg })
-                    }]
-                };
-            }
         }
     );
 

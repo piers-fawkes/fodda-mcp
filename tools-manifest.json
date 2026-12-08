@@ -1,8 +1,8 @@
 {
   "generated_from": "Fodda MCP src/toolHandlers.ts",
   "note": "Source of truth for callable MCP tools. Public pricing is hosted at https://fodda.ai/pricing.",
-  "count": 56,
-  "billable": 27,
+  "count": 54,
+  "billable": 25,
   "tools": [
     {
       "name": "begin_expert_onboarding",
@@ -73,7 +73,7 @@
         "chatgpt",
         "claude"
       ],
-      "description": "Polling and retrieval layer for deep research jobs and recent app.fodda.ai answers (24h retention): checks execution status of deep_research_topic jobs, lists recent app.fodda.ai answers when view=\"recent_answers\" or job_id is omitted, or fetches a specific app answer by its ans_<8hex> ID (or 8-char hex prefix). Sibling routing: Use check_research_status for deep_research_topic jobs and recent app answers; use check_deliverable_status for analyst documents; use check_supplemental_status for supplemental data queries."
+      "description": "Polling and retrieval layer for deep research jobs: checks execution status and retrieves the completed research briefing report. Call after initiating deep_research_topic—poll every 10 seconds until status transitions to COMPLETE or FAILED. Sibling routing: Use check_research_status for deep_research_topic jobs; use check_deliverable_status for analyst documents; use check_supplemental_status for supplemental data queries. Returns execution status (IN_PROGRESS, COMPLETE, FAILED), completion percentage, and the full Markdown briefing report upon completion."
     },
     {
       "name": "check_supplemental_status",
@@ -703,34 +703,6 @@
         "mcp"
       ],
       "description": "User search scope preference manager: toggles inclusion or exclusion preferences for specific knowledge graphs (e.g., 'Don't include the sports graph in my searches', 'Re-enable the beauty graph'). Preferences persist across sessions in the user profile. Sibling routing: Use toggle_graph_preference to set permanent search filtering; use update_user_profile for general account context; pass explicit graphs or graphId directly on search_graph for one-off query overrides. Returns updated user graph preference state and confirmation status."
-    },
-    {
-      "name": "verify_claim",
-      "kind": "tool",
-      "bills_as": "human_agent_consult",
-      "category": "Expert",
-      "profiles": [
-        "mcp",
-        "expert-consult",
-        "copilot",
-        "chatgpt",
-        "claude",
-        "grok-brand-context"
-      ],
-      "description": "Use when verifying a factual claim, hypothesis, or strategic assertion against a named practitioner's curated knowledge graph via their AI-powered Human Agent (Digital Twin) model. Evaluates whether the practitioner's documented research and domain evidence supports or refutes the claim. If analyst_id is omitted, automatically routes to the most relevant active Human Agent covering the domain. Sibling routing: Use verify_claim to evaluate a claim against a specific practitioner's knowledge graph and receive a structured verdict; use verify_market_claim for multi-graph algorithmic 5-gate verification across 100+ graphs and earnings. Returns a structured verification object with verdict (\"confirms\", \"contradicts\", \"partial\", or \"no_coverage\"), confidence (\"full\", \"partial\", or \"thin\"), one_line summary, rationale, cited sources, and expert attribution."
-    },
-    {
-      "name": "verify_market_claim",
-      "kind": "tool",
-      "bills_as": "verify_market_claim",
-      "category": "Intelligence",
-      "profiles": [
-        "mcp",
-        "copilot",
-        "chatgpt",
-        "claude"
-      ],
-      "description": "Use when verifying a factual market claim against 100+ knowledge graphs, primary research citations, and corporate earnings divergence through 5 sequential kill-gates (grounding, contradiction, freshness, corroboration, divergence). Sibling routing: Use verify_market_claim for objective, multi-source empirical data verification and contradiction scoring; use verify_claim to evaluate a claim against a specific practitioner's curated knowledge graph via their AI-powered Human Agent model. Returns structured verdict ([VERIFIED], [REFUTED_BY_EVIDENCE], [INSUFFICIENT_EVIDENCE], [UNGROUNDED_SPECULATION]), supporting evidence citations, and contradiction scores."
     }
   ]
 }

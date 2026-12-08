@@ -69,8 +69,6 @@ export const TOOL_HUMAN_LABELS: Record<string, string> = {
     discover_adjacent_trends: "Fodda's adjacent trend signals",
 
     // Pressure-test
-    verify_market_claim: "Fodda's market claim verifier",
-    verify_claim: "Fodda's expert claim verifier",
     get_earnings_divergence: "Fodda's earnings divergence analysis",
 
     // Ask an expert
@@ -227,18 +225,6 @@ export const TOOL_GUIDE_DEFINITIONS: Record<string, ToolGuideDefinition> = {
     },
 
     // ── 2. Pressure-test ──────────────────────────────────────────
-    verify_market_claim: {
-        section: 'Pressure-test',
-        what_you_get: "Anti-hallucination factual claim evaluation scored across Fodda's 5 verification criteria.",
-        when_to_use: 'Use to test a strategic premise or market thesis against verified evidence and counter-signals.',
-        example_prompt: 'We think Gen Z is moving away from traditional luxury. Pressure-test that.'
-    },
-    verify_claim: {
-        section: 'Pressure-test',
-        what_you_get: 'Verification verdict (confirmed, challenged, unsupported) with primary evidence citations.',
-        when_to_use: 'Use to verify specific factual claims against underlying knowledge graphs.',
-        example_prompt: 'Pressure-test whether plant-based meat sales declined in Q4.'
-    },
     get_earnings_divergence: {
         section: 'Pressure-test',
         what_you_get: 'Analyst-management divergence analysis where executive answers deflect analyst questions.',

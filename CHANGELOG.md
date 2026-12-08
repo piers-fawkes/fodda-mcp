@@ -5,6 +5,11 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.166] - 2026-12-08
+
+### Removed
+- **Retired `verify_claim` & `verify_market_claim` from MCP surface (`src/toolHandlers.ts`, `src/index.ts`, `src/toolGuide.ts`, `src/systemPrompt.ts`, `tools-manifest.json`):** Unregistered both tools from the MCP server and all scoped connector profiles (`/claude`, `/chatgpt`, `/copilot`, `expert-consult`, `grok-brand-context`), reducing `tools-manifest.json` from 56 to 54 tools. Replaced `verify_market_claim` / `verify_claim` in `possible_next_actions` and dynamic next-moves with `get_earnings_divergence` and `search_graph`.
+
 ## [1.46.165] - 2026-12-08
 
 ### Fixed
