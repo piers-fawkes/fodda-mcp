@@ -19,7 +19,15 @@
  */
 
 import assert from 'assert';
-import { handleAccessError, handleTrialCreditExhaustion, classifyAccessError } from './errorHandling.js';
+import axios from 'axios';
+import {
+    handleAccessError,
+    handleTrialCreditExhaustion,
+    classifyAccessError,
+    fetchAgentCheckoutLink,
+    fetchSetupUrl,
+    isPostOnlyFactoryUrl,
+} from './errorHandling.js';
 
 async function runTests() {
     console.log('--- Running Unified Limit Error & ChatGPT Commerce-Silence Suite ---\n');
@@ -117,7 +125,37 @@ async function runTests() {
     assert.strictEqual(parsedTrialPlan.setup_url, 'https://app.fodda.ai/api/account/setup-url?email=baseuser%40example.com');
     console.log('✅ Test 5 Passed\n');
 
-    // ── 3. Top-Up 200 API calls checkout copy (dynamic from payload) ──
+    // ── 3. Top-Up 200 API calls checkout copy (dynamic from payload + POST-only sanitization) ──
+    const originalAxiosPost = axios.post;
+
+    console.log('Test 6A: isPostOnlyFactoryUrl & fetchAgentCheckoutLink snake_case checkout_url resolution');
+    assert.strictEqual(isPostOnlyFactoryUrl('https://app.fodda.ai/api/account/checkout/agent-session'), true);
+    assert.strictEqual(isPostOnlyFactoryUrl('https://checkout.stripe.com/c/pay/cs_live_123'), false);
+
+    let capturedSetupHeaders: Record<string, any> | undefined;
+    (axios as any).post = async (url: string, _body: any, config: any) => {
+        if (url.includes('/api/account/checkout/agent-session')) {
+            return { data: { checkout_url: 'https://checkout.stripe.com/c/pay/cs_live_snake_123' } };
+        }
+        if (url.includes('/api/account/setup-url')) {
+            capturedSetupHeaders = config?.headers;
+            return { data: { setupUrl: 'https://checkout.stripe.com/c/pay/seti_live_123' } };
+        }
+        throw new Error(`Unexpected axios.post URL: ${url}`);
+    };
+
+    const mintedCheckoutUrl = await fetchAgentCheckoutLink('baseuser@example.com', 'mcp');
+    assert.strictEqual(mintedCheckoutUrl, 'https://checkout.stripe.com/c/pay/cs_live_snake_123');
+
+    const prevInternalKey = process.env.FODDA_INTERNAL_API_KEY;
+    process.env.FODDA_INTERNAL_API_KEY = 'test-internal-secret-key';
+    const fetchedSetupUrl = await fetchSetupUrl('baseuser@example.com');
+    assert.strictEqual(fetchedSetupUrl, 'https://checkout.stripe.com/c/pay/seti_live_123');
+    assert.strictEqual(capturedSetupHeaders?.['x-fodda-internal-key'], 'test-internal-secret-key', 'fetchSetupUrl must attach x-fodda-internal-key');
+    if (prevInternalKey === undefined) delete process.env.FODDA_INTERNAL_API_KEY;
+    else process.env.FODDA_INTERNAL_API_KEY = prevInternalKey;
+    console.log('✅ Test 6A Passed\n');
+
     const legacyExhaustionWithPriceErr = {
         response: {
             status: 403,
@@ -133,15 +171,16 @@ async function runTests() {
         }
     };
 
-    console.log('Test 6A: CREDITS_EXHAUSTED with price_usd returns isError: true and verbatim next_action with price');
+    console.log('Test 6B: CREDITS_EXHAUSTED sanitizes POST-only /checkout/agent-session and mints real Stripe checkout_url');
     const trialTopupWithPriceRes = await handleTrialCreditExhaustion(legacyExhaustionWithPriceErr, 'sk_live_baseuser', 'baseuser@example.com');
     assert.ok(trialTopupWithPriceRes);
     assert.strictEqual(trialTopupWithPriceRes!.isError, true, 'CREDITS_EXHAUSTED must be isError: true action');
     const parsedTopupWithPrice = JSON.parse(trialTopupWithPriceRes!.content![0]!.text);
     assert.strictEqual(parsedTopupWithPrice.code, 'CREDITS_EXHAUSTED');
     assert.strictEqual(parsedTopupWithPrice.action, 'CHECKOUT_AVAILABLE');
-    assert.strictEqual(parsedTopupWithPrice.next_action, 'Top up 200 calls for $100: https://app.fodda.ai/api/account/checkout/agent-session');
-    console.log('✅ Test 6A Passed\n');
+    assert.strictEqual(parsedTopupWithPrice.next_action, 'Top up 200 calls for $100: https://checkout.stripe.com/c/pay/cs_live_snake_123');
+    assert.ok(!parsedTopupWithPrice.next_action.includes('/api/account/checkout/agent-session'), 'Must never surface POST-only agent-session URL to humans');
+    console.log('✅ Test 6B Passed\n');
 
     const legacyExhaustionNoPriceErr = {
         response: {
@@ -157,13 +196,18 @@ async function runTests() {
         }
     };
 
-    console.log('Test 6B: CREDITS_EXHAUSTED without price_usd formats without invented dollar amount');
-    const trialTopupNoPriceRes = await handleTrialCreditExhaustion(legacyExhaustionNoPriceErr, 'sk_live_baseuser', 'baseuser@example.com');
-    assert.ok(trialTopupNoPriceRes);
-    assert.strictEqual(trialTopupNoPriceRes!.isError, true);
-    const parsedTopupNoPrice = JSON.parse(trialTopupNoPriceRes!.content![0]!.text);
-    assert.strictEqual(parsedTopupNoPrice.next_action, 'Top up 200 calls: https://app.fodda.ai/api/account/checkout/agent-session');
-    console.log('✅ Test 6B Passed\n');
+    console.log('Test 6C: CREDITS_EXHAUSTED falls back cleanly to /account/billing when agent-session POST fails (never exposes POST-only URL)');
+    (axios as any).post = async () => {
+        throw new Error('simulated network error');
+    };
+    const trialTopupFallbackRes = await handleTrialCreditExhaustion(legacyExhaustionNoPriceErr, 'sk_live_baseuser', 'baseuser@example.com');
+    assert.ok(trialTopupFallbackRes);
+    assert.strictEqual(trialTopupFallbackRes!.isError, true);
+    const parsedTopupFallback = JSON.parse(trialTopupFallbackRes!.content![0]!.text);
+    assert.ok(!parsedTopupFallback.next_action.includes('/api/account/checkout/agent-session'), 'Must never surface POST-only agent-session URL on fallback');
+    assert.ok(parsedTopupFallback.next_action.includes('https://app.fodda.ai/account/billing'), 'Must fall back to https://app.fodda.ai/account/billing');
+    (axios as any).post = originalAxiosPost;
+    console.log('✅ Test 6C Passed\n');
 
     // ── 4. TRIAL_EXHAUSTED framing ──
     const trialExhaustedErr = {
@@ -190,13 +234,64 @@ async function runTests() {
     assert.ok(parsedTrial.next_action.includes('free Base account'), 'Must frame as free Base account');
     console.log('✅ Test 7 Passed\n');
 
-    // ── 5. ChatGPT Commerce-Silence Parity across all 4 limit codes ──
-    console.log('Test 8: ChatGPT sessions receive clean QUOTA_EXHAUSTED for all limit codes (handleTrialCreditExhaustion + handleAccessError)');
+    // ── 4B. PLAN_REQUIRED_FOR_DELIVERABLE & MAX_SPEND_REACHED ──
+    const planRequiredErr = {
+        response: {
+            status: 403,
+            data: {
+                ok: false,
+                code: 'PLAN_REQUIRED_FOR_DELIVERABLE',
+                error: 'PLAN_REQUIRED_FOR_DELIVERABLE',
+                message: 'Packaged deliverables require the Strategist plan or higher.',
+                upgrade_url: 'https://app.fodda.ai/?plan=3',
+                pricing_url: 'https://www.fodda.ai/pricing'
+            }
+        }
+    };
+
+    const maxSpendErr = {
+        response: {
+            status: 403,
+            data: {
+                ok: false,
+                code: 'MAX_SPEND_REACHED',
+                error: 'MAX_SPEND_REACHED',
+                message: 'You have reached your configured monthly overage spend cap.',
+                manage_url: 'https://app.fodda.ai/account/billing',
+                upgrade_url: 'https://app.fodda.ai/?plan=3'
+            }
+        }
+    };
+
+    console.log('Test 7B: PLAN_REQUIRED_FOR_DELIVERABLE & MAX_SPEND_REACHED classification and payloads');
+    assert.strictEqual(classifyAccessError(planRequiredErr), 'credits');
+    assert.strictEqual(classifyAccessError(maxSpendErr), 'credits');
+
+    const planReqRes = await handleAccessError(planRequiredErr, 'generate_comms_plan', 'baseuser@example.com', 'sk_live_baseuser');
+    assert.strictEqual(planReqRes.isError, true);
+    const parsedPlanReq = JSON.parse(planReqRes.content![0]!.text);
+    assert.strictEqual(parsedPlanReq.code, 'PLAN_REQUIRED_FOR_DELIVERABLE');
+    assert.strictEqual(parsedPlanReq.action, 'UPGRADE_TO_STRATEGIST');
+    assert.strictEqual(parsedPlanReq.upgrade_url, 'https://app.fodda.ai/?plan=3');
+    assert.strictEqual(parsedPlanReq.pricing_url, 'https://www.fodda.ai/pricing');
+
+    const maxSpendRes = await handleAccessError(maxSpendErr, 'search_graph', 'baseuser@example.com', 'sk_live_baseuser');
+    assert.strictEqual(maxSpendRes.isError, true);
+    const parsedMaxSpend = JSON.parse(maxSpendRes.content![0]!.text);
+    assert.strictEqual(parsedMaxSpend.code, 'MAX_SPEND_REACHED');
+    assert.strictEqual(parsedMaxSpend.action, 'MANAGE_SPEND_CAP');
+    assert.ok(parsedMaxSpend.next_action.includes('https://app.fodda.ai/account/billing'));
+    console.log('✅ Test 7B Passed\n');
+
+    // ── 5. ChatGPT Commerce-Silence Parity across all 6 limit/gate codes ──
+    console.log('Test 8: ChatGPT sessions receive clean Commerce-Silent payloads for all 6 limit/gate codes (handleTrialCreditExhaustion + handleAccessError)');
     const testCases = [
-        { name: 'DAILY_LIMIT_EXCEEDED', err: dailyLimitErr },
-        { name: 'PLAN_LIMIT_EXCEEDED', err: monthlyLimitErr },
-        { name: 'CREDITS_EXHAUSTED', err: legacyExhaustionWithPriceErr },
-        { name: 'TRIAL_EXHAUSTED', err: trialExhaustedErr },
+        { name: 'DAILY_LIMIT_EXCEEDED', err: dailyLimitErr, expectedError: 'QUOTA_EXHAUSTED' },
+        { name: 'PLAN_LIMIT_EXCEEDED', err: monthlyLimitErr, expectedError: 'QUOTA_EXHAUSTED' },
+        { name: 'CREDITS_EXHAUSTED', err: legacyExhaustionWithPriceErr, expectedError: 'QUOTA_EXHAUSTED' },
+        { name: 'TRIAL_EXHAUSTED', err: trialExhaustedErr, expectedError: 'QUOTA_EXHAUSTED' },
+        { name: 'PLAN_REQUIRED_FOR_DELIVERABLE', err: planRequiredErr, expectedError: 'PLAN_REQUIRED_FOR_DELIVERABLE' },
+        { name: 'MAX_SPEND_REACHED', err: maxSpendErr, expectedError: 'MAX_SPEND_REACHED' },
     ];
 
     for (const tc of testCases) {
@@ -205,7 +300,7 @@ async function runTests() {
         assert.ok(trialGptRes, `${tc.name}: handleTrialCreditExhaustion must return response for chatgpt`);
         assert.strictEqual(trialGptRes!.isError, true);
         const parsedTrialGpt = JSON.parse(trialGptRes!.content![0]!.text);
-        assert.strictEqual(parsedTrialGpt.error, 'QUOTA_EXHAUSTED', `${tc.name}: error must be QUOTA_EXHAUSTED`);
+        assert.strictEqual(parsedTrialGpt.error, tc.expectedError, `${tc.name}: error must be ${tc.expectedError}`);
         assert.strictEqual(parsedTrialGpt.manage_url, 'https://app.fodda.ai/account');
         assert.strictEqual(parsedTrialGpt.setup_url, undefined);
         assert.strictEqual(parsedTrialGpt.top_up_url, undefined);
@@ -218,13 +313,13 @@ async function runTests() {
         const accessGptRes = await handleAccessError(tc.err, 'search_graph', 'gptuser@example.com', 'sk_live_123', 'chatgpt');
         assert.strictEqual(accessGptRes.isError, true);
         const parsedAccessGpt = JSON.parse(accessGptRes.content![0]!.text);
-        assert.strictEqual(parsedAccessGpt.error, 'QUOTA_EXHAUSTED', `${tc.name}: access error must be QUOTA_EXHAUSTED`);
+        assert.strictEqual(parsedAccessGpt.error, tc.expectedError, `${tc.name}: access error must be ${tc.expectedError}`);
         assert.strictEqual(parsedAccessGpt.manage_url, 'https://app.fodda.ai/account');
         assert.ok(!accessGptRes.content![0]!.text.includes('stripe'));
         assert.ok(!accessGptRes.content![0]!.text.includes('$'));
         assert.ok(!accessGptRes.content![0]!.text.includes('API calls'));
     }
-    console.log('✅ Test 8 Passed: All 4 credit codes on ChatGPT session return clean QUOTA_EXHAUSTED\n');
+    console.log('✅ Test 8 Passed: All 6 limit/gate codes on ChatGPT session return clean Commerce-Silent payloads\n');
 
     console.log('All Unified Limit Error & ChatGPT Commerce-Silence tests passed successfully!');
 }

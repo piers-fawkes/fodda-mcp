@@ -19,18 +19,28 @@ const APP_BASE_URL = process.env.FODDA_APP_URL || 'https://app.fodda.ai';
 // ---------------------------------------------------------------------------
 
 /**
+ * Returns true if the URL points to the POST-only agent-session checkout factory endpoint,
+ * which must NEVER be surfaced directly to human users (clicking it opens HTTP 404).
+ */
+export function isPostOnlyFactoryUrl(u?: string | null): boolean {
+    if (!u || typeof u !== 'string') return false;
+    return u.includes('/api/account/checkout/agent-session');
+}
+
+/**
  * Attempt to create a Stripe Checkout session via the App's agent-session endpoint.
  * Returns the checkout URL on success, or null on failure.
- * Non-blocking: failures fall back to the pricing page URL.
+ * Non-blocking: failures fall back to the billing page URL.
  */
-async function fetchAgentCheckoutLink(email: string | null, source: string = 'mcp'): Promise<string | null> {
+export async function fetchAgentCheckoutLink(email: string | null, source: string = 'mcp'): Promise<string | null> {
     try {
         const response = await axios.post(
             `${APP_BASE_URL}/api/account/checkout/agent-session`,
             { email, source },
             { headers: { 'Content-Type': 'application/json' }, timeout: 8000 }
         );
-        return response.data?.checkoutUrl || response.data?.url || null;
+        const candidate = response.data?.checkout_url || response.data?.checkoutUrl || response.data?.url || null;
+        return isPostOnlyFactoryUrl(candidate) ? null : candidate;
     } catch (err: any) {
         console.warn(`[agent-checkout] Failed to create checkout session: ${err?.message}`);
         return null;
@@ -42,15 +52,19 @@ async function fetchAgentCheckoutLink(email: string | null, source: string = 'mc
  * Calls the App's setup-url endpoint. Returns the URL on success, or null on failure.
  * Non-blocking: failures fall back to the billing page URL.
  */
-async function fetchSetupUrl(emailOrAccountId: string): Promise<string | null> {
+export async function fetchSetupUrl(emailOrAccountId: string): Promise<string | null> {
     try {
         const body = emailOrAccountId.includes('@')
             ? { email: emailOrAccountId }
             : { accountId: emailOrAccountId };
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (process.env.FODDA_INTERNAL_API_KEY) {
+            headers['x-fodda-internal-key'] = process.env.FODDA_INTERNAL_API_KEY;
+        }
         const response = await axios.post(
             `${APP_BASE_URL}/api/account/setup-url`,
             body,
-            { headers: { 'Content-Type': 'application/json' }, timeout: 8000 }
+            { headers, timeout: 8000 }
         );
         return response.data?.setupUrl || null;
     } catch (err: any) {
@@ -85,6 +99,8 @@ export function classifyAccessError(err: any): 'forbidden' | 'disabled' | 'credi
     if (code === 'LEGACY_TRIAL_RETIRED') return 'legacy_retired';
     if (code === 'GRAPH_DISABLED' || msg.includes('disabled')) return 'disabled';
     if (
+        code === 'PLAN_REQUIRED_FOR_DELIVERABLE' ||
+        code === 'MAX_SPEND_REACHED' ||
         code === 'CARD_REQUIRED_FOR_DELIVERABLE' ||
         code === 'CREDITS_EXHAUSTED' ||
         code === 'INSUFFICIENT_CREDITS' ||
@@ -92,6 +108,9 @@ export function classifyAccessError(err: any): 'forbidden' | 'disabled' | 'credi
         code === 'DAILY_LIMIT_EXCEEDED' ||
         code === 'PLAN_LIMIT_EXCEEDED' ||
         code === 'TRIAL_EXHAUSTED' ||
+        msg.includes('plan_required_for_deliverable') ||
+        msg.includes('strategist plan') ||
+        msg.includes('monthly overage spend cap') ||
         msg.includes('card_required_for_deliverable') ||
         msg.includes('card required for deliverable') ||
         msg.includes('card required') ||
@@ -111,7 +130,7 @@ export function classifyAccessError(err: any): 'forbidden' | 'disabled' | 'credi
 // ---------------------------------------------------------------------------
 
 export interface UnifiedLimitErrorOptions {
-    code: 'DAILY_LIMIT_EXCEEDED' | 'PLAN_LIMIT_EXCEEDED' | 'CREDITS_EXHAUSTED' | 'TRIAL_EXHAUSTED' | 'CARD_REQUIRED_FOR_DELIVERABLE';
+    code: 'DAILY_LIMIT_EXCEEDED' | 'PLAN_LIMIT_EXCEEDED' | 'CREDITS_EXHAUSTED' | 'TRIAL_EXHAUSTED' | 'CARD_REQUIRED_FOR_DELIVERABLE' | 'PLAN_REQUIRED_FOR_DELIVERABLE' | 'MAX_SPEND_REACHED';
     setupUrl?: string | null;
     topUpUrl?: string | null;
     overageRateUsd?: number | null;
@@ -119,7 +138,7 @@ export interface UnifiedLimitErrorOptions {
     renewsAt?: string | null;
     usage?: any;
     payg?: any;
-    agentCheckout?: { url?: string; api_calls?: number; price_usd?: number; price?: number } | null;
+    agentCheckout?: { url?: string; checkout_url?: string; checkoutUrl?: string; api_calls?: number; price_usd?: number; price?: number } | null;
 }
 
 export function buildChatGptQuotaExhausted(): { isError: boolean; content: { type: 'text'; text: string }[] } {
@@ -136,6 +155,67 @@ export function buildChatGptQuotaExhausted(): { isError: boolean; content: { typ
     };
 }
 
+function buildChatGptLimitResponse(err: any): { isError: boolean; content: { type: 'text'; text: string }[] } {
+    const rawCode = typeof err.response?.data?.error === 'string'
+        ? err.response.data.error
+        : (err.response?.data?.error?.code || err.response?.data?.code || err.response?.data?.error_code || '');
+    const code = rawCode.toString().toUpperCase();
+    const msg = (err.response?.data?.message || err.response?.data?.error?.message || (typeof err.response?.data?.error === 'string' ? err.response.data.error : '') || err.message || '').toString().toLowerCase();
+
+    if (code === 'PLAN_REQUIRED_FOR_DELIVERABLE' || msg.includes('plan_required_for_deliverable') || msg.includes('strategist plan')) {
+        return {
+            isError: true,
+            content: [{
+                type: 'text' as const,
+                text: JSON.stringify({
+                    code: 'PLAN_REQUIRED_FOR_DELIVERABLE',
+                    status: 'PLAN_REQUIRED_FOR_DELIVERABLE',
+                    error: 'PLAN_REQUIRED_FOR_DELIVERABLE',
+                    action: 'UPGRADE_TO_STRATEGIST',
+                    message: 'This deliverable requires a higher Fodda plan. Manage your Fodda account at https://app.fodda.ai/account.',
+                    manage_url: 'https://app.fodda.ai/account'
+                }, null, 2)
+            }]
+        };
+    }
+
+    if (code === 'MAX_SPEND_REACHED' || msg.includes('monthly overage spend cap')) {
+        return {
+            isError: true,
+            content: [{
+                type: 'text' as const,
+                text: JSON.stringify({
+                    code: 'MAX_SPEND_REACHED',
+                    status: 'MAX_SPEND_REACHED',
+                    error: 'MAX_SPEND_REACHED',
+                    action: 'MANAGE_SPEND_CAP',
+                    message: 'Monthly spend cap reached. Manage your Fodda account at https://app.fodda.ai/account.',
+                    manage_url: 'https://app.fodda.ai/account'
+                }, null, 2)
+            }]
+        };
+    }
+
+    if (code === 'CARD_REQUIRED_FOR_DELIVERABLE' || msg.includes('card_required_for_deliverable') || msg.includes('card required for deliverable') || msg.includes('card required')) {
+        return {
+            isError: true,
+            content: [{
+                type: 'text' as const,
+                text: JSON.stringify({
+                    code: 'CARD_REQUIRED_FOR_DELIVERABLE',
+                    status: 'CARD_REQUIRED_FOR_DELIVERABLE',
+                    error: 'CARD_REQUIRED_FOR_DELIVERABLE',
+                    action: 'SETUP_CARD',
+                    message: 'A saved payment method or paid plan is required for this deliverable. Manage your Fodda account at https://app.fodda.ai/account.',
+                    manage_url: 'https://app.fodda.ai/account'
+                }, null, 2)
+            }]
+        };
+    }
+
+    return buildChatGptQuotaExhausted();
+}
+
 export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
     isError: boolean;
     content: { type: 'text'; text: string }[];
@@ -147,14 +227,24 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
     const overageRateStr = options.overageRateUsd != null ? `$${options.overageRateUsd}` : null;
     const rateSuffix = overageRateStr ? ` at ${overageRateStr} per call` : '';
 
-    if (options.code === 'DAILY_LIMIT_EXCEEDED') {
+    if (options.code === 'PLAN_REQUIRED_FOR_DELIVERABLE') {
+        cause = 'Packaged deliverables and scheduled trackers require the Strategist plan or higher.';
+        action = 'UPGRADE_TO_STRATEGIST';
+        const upUrl = options.upgradeUrl || `${APP_BASE_URL}/?plan=3`;
+        next_action = `Packaged deliverables and scheduled trackers require the Strategist plan ($99/month for 200 API calls) or higher. Upgrade to Strategist at ${upUrl} or compare plans at https://www.fodda.ai/pricing`;
+    } else if (options.code === 'MAX_SPEND_REACHED') {
+        cause = 'Configured monthly overage spend cap reached.';
+        action = 'MANAGE_SPEND_CAP';
+        const upUrl = options.upgradeUrl || `${APP_BASE_URL}/?plan=3`;
+        next_action = `You have reached your configured monthly overage spend cap. Raise or remove your monthly spend cap at ${APP_BASE_URL}/account/billing or upgrade to Strategist at ${upUrl}.`;
+    } else if (options.code === 'DAILY_LIMIT_EXCEEDED') {
         cause = 'Daily call limit reached on free Base tier.';
         action = options.setupUrl ? 'SETUP_CARD' : 'UPGRADE_REQUIRED';
         if (options.setupUrl) {
-            next_action = `Daily call limit reached on free Base tier. Add a card to keep going without daily limits${rateSuffix}: ${options.setupUrl}`;
+            next_action = `Daily 25-call limit reached on free Base tier. Add a card to lift daily limits, renew your 50 free calls monthly, and enable Base overage${rateSuffix}: ${options.setupUrl}`;
         } else {
-            const upUrl = options.upgradeUrl || `${APP_BASE_URL}/billing`;
-            next_action = `Daily call limit reached on free Base tier. Manage your billing at ${upUrl} to remove daily limits${rateSuffix}.`;
+            const upUrl = options.upgradeUrl || `${APP_BASE_URL}/account/billing`;
+            next_action = `Daily 25-call limit reached on free Base tier. Manage your billing at ${upUrl} to lift daily limits, renew your 50 free calls monthly, and enable Base overage${rateSuffix}.`;
         }
     } else if (options.code === 'CARD_REQUIRED_FOR_DELIVERABLE') {
         cause = 'A saved payment method or paid plan is required to generate this deliverable.';
@@ -169,10 +259,10 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
         cause = 'Monthly plan API call limit exceeded.';
         action = options.setupUrl ? 'ADD_PAYMENT_METHOD' : 'VISIT_BILLING';
         if (options.setupUrl) {
-            next_action = `You're out of monthly calls. Add a card to keep going${rateSuffix}: ${options.setupUrl}`;
+            next_action = `You've used your free Base API calls. Add a card to unlock monthly 50-call renewals and continue with Base overage${rateSuffix}: ${options.setupUrl} — or upgrade to Strategist at ${APP_BASE_URL}/?plan=3`;
         } else {
-            const upUrl = options.upgradeUrl || `${APP_BASE_URL}?view=billing`;
-            next_action = `You're out of monthly calls. Manage your billing at ${upUrl} to continue.`;
+            const upUrl = options.upgradeUrl || `${APP_BASE_URL}/account/billing`;
+            next_action = `You've used your free Base API calls. Manage your billing at ${upUrl} to continue — or upgrade to Strategist at ${APP_BASE_URL}/?plan=3.`;
         }
     } else if (options.code === 'TRIAL_EXHAUSTED') {
         cause = 'Trial query allowance exhausted.';
@@ -182,7 +272,8 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
     } else {
         // CREDITS_EXHAUSTED
         cause = 'Monthly credit limit exhausted.';
-        const checkoutUrl = options.topUpUrl || options.agentCheckout?.url || null;
+        const rawCheckoutUrl = options.topUpUrl || options.agentCheckout?.checkout_url || options.agentCheckout?.checkoutUrl || options.agentCheckout?.url || null;
+        const checkoutUrl = isPostOnlyFactoryUrl(rawCheckoutUrl) ? null : rawCheckoutUrl;
         const calls = options.agentCheckout?.api_calls || options.usage?.top_up_calls || null;
         const price = options.agentCheckout?.price_usd ?? options.agentCheckout?.price ?? options.usage?.top_up_price_usd ?? null;
 
@@ -202,7 +293,7 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
             next_action = `You're out of credits this cycle. Add a card to keep going${rateSuffix}: ${options.setupUrl}`;
         } else {
             action = 'UPGRADE_REQUIRED';
-            const upUrl = options.upgradeUrl || `${APP_BASE_URL}/account`;
+            const upUrl = options.upgradeUrl || `${APP_BASE_URL}/account/billing`;
             next_action = `You've used all your credits this cycle. Manage your account or upgrade your plan at ${upUrl}.`;
         }
     }
@@ -219,18 +310,26 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
         payload.setup_url = options.setupUrl;
         payload.setupUrl = options.setupUrl;
     }
-    if (options.topUpUrl) {
+    if (options.topUpUrl && !isPostOnlyFactoryUrl(options.topUpUrl)) {
         payload.top_up_url = options.topUpUrl;
     }
     if (options.overageRateUsd != null) {
         payload.overage_rate_usd = options.overageRateUsd;
     }
-    if (options.upgradeUrl) {
-        payload.upgrade_url = options.upgradeUrl;
-        payload.upgradeUrl = options.upgradeUrl;
+    const resolvedUpgradeUrl = options.code === 'PLAN_REQUIRED_FOR_DELIVERABLE'
+        ? (options.upgradeUrl || `${APP_BASE_URL}/?plan=3`)
+        : options.upgradeUrl;
+    if (resolvedUpgradeUrl) {
+        payload.upgrade_url = resolvedUpgradeUrl;
+        payload.upgradeUrl = resolvedUpgradeUrl;
     }
-    if (options.code === 'CARD_REQUIRED_FOR_DELIVERABLE') {
+    if (options.code === 'PLAN_REQUIRED_FOR_DELIVERABLE') {
+        payload.pricing_url = 'https://www.fodda.ai/pricing';
+    } else if (options.code === 'CARD_REQUIRED_FOR_DELIVERABLE') {
         payload.pricing_url = options.upgradeUrl || 'https://www.fodda.ai/pricing';
+    }
+    if (options.code === 'MAX_SPEND_REACHED') {
+        payload.manage_url = `${APP_BASE_URL}/account/billing`;
     }
     if (options.renewsAt) {
         payload.renews_at = options.renewsAt;
@@ -263,13 +362,17 @@ function extractLimitDetails(err: any, sessionUserId?: string) {
     const code = rawCode.toString().toUpperCase();
     const msg = (data.message || errorData.message || (typeof data.error === 'string' ? data.error : '') || err.message || '').toString().toLowerCase();
 
-    const isCardRequired = code === 'CARD_REQUIRED_FOR_DELIVERABLE' || msg.includes('card_required_for_deliverable') || msg.includes('card required for deliverable') || msg.includes('card required');
-    const isDaily = !isCardRequired && (code === 'DAILY_LIMIT_EXCEEDED' || msg.includes('daily limit') || msg.includes('50-call'));
-    const isTrial = !isCardRequired && isIndividualTrial(err);
-    const isPlan = !isCardRequired && (code === 'PLAN_LIMIT_EXCEEDED' || code === 'LIMIT_EXCEEDED' || msg.includes('monthly api call limit') || msg.includes('monthly credit limit reached') || msg.includes('plan limit'));
+    const isPlanRequired = code === 'PLAN_REQUIRED_FOR_DELIVERABLE' || msg.includes('plan_required_for_deliverable') || msg.includes('strategist plan');
+    const isMaxSpend = !isPlanRequired && (code === 'MAX_SPEND_REACHED' || msg.includes('monthly overage spend cap'));
+    const isCardRequired = !isPlanRequired && !isMaxSpend && (code === 'CARD_REQUIRED_FOR_DELIVERABLE' || msg.includes('card_required_for_deliverable') || msg.includes('card required for deliverable') || msg.includes('card required'));
+    const isDaily = !isPlanRequired && !isMaxSpend && !isCardRequired && (code === 'DAILY_LIMIT_EXCEEDED' || msg.includes('daily limit') || msg.includes('50-call'));
+    const isTrial = !isPlanRequired && !isMaxSpend && !isCardRequired && isIndividualTrial(err);
+    const isPlan = !isPlanRequired && !isMaxSpend && !isCardRequired && (code === 'PLAN_LIMIT_EXCEEDED' || code === 'LIMIT_EXCEEDED' || msg.includes('monthly api call limit') || msg.includes('monthly credit limit reached') || msg.includes('plan limit'));
 
-    let limitCode: 'DAILY_LIMIT_EXCEEDED' | 'PLAN_LIMIT_EXCEEDED' | 'CREDITS_EXHAUSTED' | 'TRIAL_EXHAUSTED' | 'CARD_REQUIRED_FOR_DELIVERABLE';
-    if (isCardRequired) limitCode = 'CARD_REQUIRED_FOR_DELIVERABLE';
+    let limitCode: UnifiedLimitErrorOptions['code'];
+    if (isPlanRequired) limitCode = 'PLAN_REQUIRED_FOR_DELIVERABLE';
+    else if (isMaxSpend) limitCode = 'MAX_SPEND_REACHED';
+    else if (isCardRequired) limitCode = 'CARD_REQUIRED_FOR_DELIVERABLE';
     else if (isDaily) limitCode = 'DAILY_LIMIT_EXCEEDED';
     else if (isTrial) limitCode = 'TRIAL_EXHAUSTED';
     else if (isPlan) limitCode = 'PLAN_LIMIT_EXCEEDED';
@@ -279,10 +382,17 @@ function extractLimitDetails(err: any, sessionUserId?: string) {
     const setupUrl = data.setupUrl || errorData.setupUrl || data.setup_url || errorData.setup_url || null;
     const agentCheckout = data.agent_checkout || errorData.agent_checkout || null;
     const payg = data.payg || errorData.payg || null;
-    const topUpUrl = agentCheckout?.url || data.top_up_url || payg?.checkoutUrl || payg?.url || payg?.link || null;
+    const rawTopUpUrl = agentCheckout?.checkout_url || agentCheckout?.checkoutUrl || agentCheckout?.url || data.top_up_url || payg?.checkout_url || payg?.checkoutUrl || payg?.url || payg?.link || null;
+    const topUpUrl = isPostOnlyFactoryUrl(rawTopUpUrl) ? null : rawTopUpUrl;
     const overageRateUsd = data.overage_rate_usd ?? payg?.pricePerCall ?? errorData.overage_rate_usd ?? null;
     const renewsAt = data.renews_at || data.nextRenewalDate || data.usage?.nextRenewalDate || null;
-    const upgradeUrl = data.upgradeUrl || data.upgrade_url || errorData.upgradeUrl || errorData.upgrade_url || (isCardRequired ? 'https://www.fodda.ai/pricing' : (isTrial ? buildPortalUpgradeUrl(email) : (limitCode === 'DAILY_LIMIT_EXCEEDED' ? `${APP_BASE_URL}/billing` : `${APP_BASE_URL}?view=billing`)));
+    const upgradeUrl = data.upgradeUrl || data.upgrade_url || errorData.upgradeUrl || errorData.upgrade_url || (
+        isPlanRequired ? `${APP_BASE_URL}/?plan=3`
+        : isMaxSpend ? `${APP_BASE_URL}/?plan=3`
+        : isCardRequired ? 'https://www.fodda.ai/pricing'
+        : isTrial ? buildPortalUpgradeUrl(email)
+        : `${APP_BASE_URL}/account/billing`
+    );
 
     return {
         limitCode,
@@ -326,28 +436,7 @@ export async function handleAccessError(err: any, toolName: string, userId?: str
     }
     if (accessType === 'credits') {
         if (source === 'chatgpt') {
-            const rawCode = typeof err.response?.data?.error === 'string'
-                ? err.response.data.error
-                : (err.response?.data?.error?.code || err.response?.data?.code || err.response?.data?.error_code || '');
-            const code = rawCode.toString().toUpperCase();
-            const msg = (err.response?.data?.message || err.response?.data?.error?.message || (typeof err.response?.data?.error === 'string' ? err.response.data.error : '') || err.message || '').toString().toLowerCase();
-            if (code === 'CARD_REQUIRED_FOR_DELIVERABLE' || msg.includes('card_required_for_deliverable') || msg.includes('card required for deliverable') || msg.includes('card required')) {
-                return {
-                    isError: true,
-                    content: [{
-                        type: 'text' as const,
-                        text: JSON.stringify({
-                            code: 'CARD_REQUIRED_FOR_DELIVERABLE',
-                            status: 'CARD_REQUIRED_FOR_DELIVERABLE',
-                            error: 'CARD_REQUIRED_FOR_DELIVERABLE',
-                            action: 'SETUP_CARD',
-                            message: 'A saved payment method or paid plan is required for this deliverable. Manage your Fodda account at https://app.fodda.ai/account.',
-                            manage_url: 'https://app.fodda.ai/account'
-                        }, null, 2)
-                    }]
-                };
-            }
-            return buildChatGptQuotaExhausted();
+            return buildChatGptLimitResponse(err);
         }
 
         const isUnauthenticated = (!apiKey || apiKey === '') && (!userId || userId === 'anonymous' || userId === 'spt_agent');
@@ -373,7 +462,13 @@ export async function handleAccessError(err: any, toolName: string, userId?: str
         const details = extractLimitDetails(err, userId);
         let setupUrl = details.setupUrl;
         const targetUser = details.email || userId;
-        if (!setupUrl && details.limitCode !== 'TRIAL_EXHAUSTED' && targetUser) {
+        if (
+            !setupUrl &&
+            details.limitCode !== 'TRIAL_EXHAUSTED' &&
+            details.limitCode !== 'PLAN_REQUIRED_FOR_DELIVERABLE' &&
+            details.limitCode !== 'MAX_SPEND_REACHED' &&
+            targetUser
+        ) {
             setupUrl = await fetchSetupUrl(targetUser);
         }
 
@@ -484,34 +579,19 @@ export async function handleTrialCreditExhaustion(
 
     // ── ChatGPT guard: zero commerce/Stripe/prices ──
     if (sessionSource === 'chatgpt') {
-        const rawCode = typeof err.response?.data?.error === 'string'
-            ? err.response.data.error
-            : (err.response?.data?.error?.code || err.response?.data?.code || err.response?.data?.error_code || '');
-        const code = rawCode.toString().toUpperCase();
-        const msg = (err.response?.data?.message || err.response?.data?.error?.message || (typeof err.response?.data?.error === 'string' ? err.response.data.error : '') || err.message || '').toString().toLowerCase();
-        if (code === 'CARD_REQUIRED_FOR_DELIVERABLE' || msg.includes('card_required_for_deliverable') || msg.includes('card required for deliverable') || msg.includes('card required')) {
-            return {
-                isError: true,
-                content: [{
-                    type: 'text' as const,
-                    text: JSON.stringify({
-                        code: 'CARD_REQUIRED_FOR_DELIVERABLE',
-                        status: 'CARD_REQUIRED_FOR_DELIVERABLE',
-                        error: 'CARD_REQUIRED_FOR_DELIVERABLE',
-                        action: 'SETUP_CARD',
-                        message: 'A saved payment method or paid plan is required for this deliverable. Manage your Fodda account at https://app.fodda.ai/account.',
-                        manage_url: 'https://app.fodda.ai/account'
-                    }, null, 2)
-                }]
-            };
-        }
-        return buildChatGptQuotaExhausted();
+        return buildChatGptLimitResponse(err);
     }
 
     const details = extractLimitDetails(err, sessionUserId);
     let setupUrl = details.setupUrl;
     const targetUser = details.email || sessionUserId;
-    if (!setupUrl && details.limitCode !== 'TRIAL_EXHAUSTED' && targetUser) {
+    if (
+        !setupUrl &&
+        details.limitCode !== 'TRIAL_EXHAUSTED' &&
+        details.limitCode !== 'PLAN_REQUIRED_FOR_DELIVERABLE' &&
+        details.limitCode !== 'MAX_SPEND_REACHED' &&
+        targetUser
+    ) {
         setupUrl = await fetchSetupUrl(targetUser);
     }
 

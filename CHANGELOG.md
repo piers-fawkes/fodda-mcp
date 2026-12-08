@@ -5,6 +5,22 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.165] - 2026-12-08
+
+### Fixed
+- **Phase 1 P0 Checkout & Setup-URL Fixes (`src/errorHandling.ts`):**
+  - `fetchSetupUrl()` now attaches `x-fodda-internal-key` (from `process.env.FODDA_INTERNAL_API_KEY`) when calling `POST /api/account/setup-url`, fixing `HTTP 401` fallback failures.
+  - `fetchAgentCheckoutLink()` now reads `checkout_url` (snake_case) in addition to `checkoutUrl` / `url`.
+  - Added `isPostOnlyFactoryUrl()` sanitization so `POST`-only `/api/account/checkout/agent-session` URLs are never surfaced to human users in `top_up_url` or `next_action`, falling back cleanly to `https://app.fodda.ai/account/billing`.
+  - Canonicalized billing management fallbacks to `https://app.fodda.ai/account/billing` and Strategist upgrade links to `https://app.fodda.ai/?plan=3`.
+
+### Added
+- **Strategist+ Deliverable Gate & Max Spend Handling (`src/errorHandling.ts`):**
+  - `classifyAccessError()`, `extractLimitDetails()`, and `buildUnifiedLimitError()` now recognize `PLAN_REQUIRED_FOR_DELIVERABLE` (`UPGRADE_TO_STRATEGIST`, `https://app.fodda.ai/?plan=3`, `https://www.fodda.ai/pricing`, skips `fetchSetupUrl`) and `MAX_SPEND_REACHED` (`MANAGE_SPEND_CAP`, `https://app.fodda.ai/account/billing`, skips `fetchSetupUrl`) as `'credits'` errors instead of silently swallowing them as `'forbidden'`.
+  - Updated `DAILY_LIMIT_EXCEEDED` and `PLAN_LIMIT_EXCEEDED` copy to frame card setup accurately as Base overage.
+  - Added ChatGPT Commerce-Silence parity for `PLAN_REQUIRED_FOR_DELIVERABLE` and `MAX_SPEND_REACHED` (`manage_url: https://app.fodda.ai/account`, zero dollar amounts, `"API calls"`, or Stripe links).
+  - Updated `src/test_limit_and_credit_card_capture.ts` and `src/test_bounded_meter_and_card_gate.ts` to cover all 6 limit/gate codes, `checkout_url` snake_case resolution, POST-only URL sanitization, `x-fodda-internal-key` header attachment, and ChatGPT Commerce-Silence parity.
+
 ## [1.46.164] - 2026-12-05
 
 ### Security

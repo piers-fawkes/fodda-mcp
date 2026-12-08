@@ -191,6 +191,80 @@ async function runTests() {
     assert.ok(!chatGptPayload.message.includes('stripe'), 'Must not mention Stripe in ChatGPT message');
     console.log('✅ Test 7 Passed\n');
 
+    // ── 6. PLAN_REQUIRED_FOR_DELIVERABLE across all 6 deliverable tools ──
+    console.log('Test 8: PLAN_REQUIRED_FOR_DELIVERABLE across all 6 deliverable tools (never silently skipped as forbidden)');
+    const planRequiredErr = {
+        response: {
+            status: 403,
+            data: {
+                ok: false,
+                error: 'PLAN_REQUIRED_FOR_DELIVERABLE',
+                code: 'PLAN_REQUIRED_FOR_DELIVERABLE',
+                message: 'Packaged deliverables and scheduled trackers require the Strategist plan or higher.',
+                upgrade_url: 'https://app.fodda.ai/?plan=3',
+                pricing_url: 'https://www.fodda.ai/pricing',
+            }
+        }
+    };
+
+    assert.strictEqual(classifyAccessError(planRequiredErr), 'credits');
+    for (const toolName of bigOfferings) {
+        const handled = await handleAccessError(planRequiredErr, toolName, 'exec@example.com', 'test-key');
+        assert.strictEqual(handled.isError, true, `${toolName} must return isError: true`);
+        const payload = JSON.parse(handled.content![0]!.text);
+        assert.strictEqual(payload.code, 'PLAN_REQUIRED_FOR_DELIVERABLE', `${toolName} code must match`);
+        assert.strictEqual(payload.action, 'UPGRADE_TO_STRATEGIST', `${toolName} action must be UPGRADE_TO_STRATEGIST`);
+        assert.strictEqual(payload.upgrade_url, 'https://app.fodda.ai/?plan=3');
+        assert.strictEqual(payload.pricing_url, 'https://www.fodda.ai/pricing');
+        assert.strictEqual(payload.setup_url, undefined, 'Must not call fetchSetupUrl on PLAN_REQUIRED_FOR_DELIVERABLE');
+        assert.ok(!payload.next_action.includes('token'), 'Must never mention tokens');
+        assert.ok(!payload.next_action.includes('SPT'), 'Must never mention SPT');
+    }
+
+    const chatGptPlanReq = await handleAccessError(planRequiredErr, 'generate_comms_plan', 'exec@example.com', 'test-key', 'chatgpt');
+    assert.strictEqual(chatGptPlanReq.isError, true);
+    const chatGptPlanReqPayload = JSON.parse(chatGptPlanReq.content![0]!.text);
+    assert.strictEqual(chatGptPlanReqPayload.code, 'PLAN_REQUIRED_FOR_DELIVERABLE');
+    assert.strictEqual(chatGptPlanReqPayload.manage_url, 'https://app.fodda.ai/account');
+    assert.ok(!chatGptPlanReq.content![0]!.text.includes('$'));
+    assert.ok(!chatGptPlanReq.content![0]!.text.includes('API calls'));
+    assert.ok(!chatGptPlanReq.content![0]!.text.includes('stripe'));
+    console.log('✅ Test 8 Passed\n');
+
+    // ── 7. MAX_SPEND_REACHED ──
+    console.log('Test 9: MAX_SPEND_REACHED classification, payload, and ChatGPT Commerce-Silence');
+    const maxSpendErr = {
+        response: {
+            status: 403,
+            data: {
+                ok: false,
+                error: 'MAX_SPEND_REACHED',
+                code: 'MAX_SPEND_REACHED',
+                message: 'Configured monthly overage spend cap reached.',
+                manage_url: 'https://app.fodda.ai/account/billing',
+                upgrade_url: 'https://app.fodda.ai/?plan=3',
+            }
+        }
+    };
+
+    assert.strictEqual(classifyAccessError(maxSpendErr), 'credits');
+    const maxSpendHandled = await handleAccessError(maxSpendErr, 'search_graph', 'exec@example.com', 'test-key');
+    assert.strictEqual(maxSpendHandled.isError, true);
+    const maxSpendPayload = JSON.parse(maxSpendHandled.content![0]!.text);
+    assert.strictEqual(maxSpendPayload.code, 'MAX_SPEND_REACHED');
+    assert.strictEqual(maxSpendPayload.action, 'MANAGE_SPEND_CAP');
+    assert.ok(maxSpendPayload.next_action.includes('https://app.fodda.ai/account/billing'));
+
+    const chatGptMaxSpend = await handleAccessError(maxSpendErr, 'search_graph', 'exec@example.com', 'test-key', 'chatgpt');
+    assert.strictEqual(chatGptMaxSpend.isError, true);
+    const chatGptMaxSpendPayload = JSON.parse(chatGptMaxSpend.content![0]!.text);
+    assert.strictEqual(chatGptMaxSpendPayload.code, 'MAX_SPEND_REACHED');
+    assert.strictEqual(chatGptMaxSpendPayload.manage_url, 'https://app.fodda.ai/account');
+    assert.ok(!chatGptMaxSpend.content![0]!.text.includes('$'));
+    assert.ok(!chatGptMaxSpend.content![0]!.text.includes('API calls'));
+    assert.ok(!chatGptMaxSpend.content![0]!.text.includes('stripe'));
+    console.log('✅ Test 9 Passed\n');
+
     console.log('====================================================');
     console.log('🎉 ALL BOUNDED METER & CARD GATE TESTS PASSED! 🎉');
     console.log('====================================================');
