@@ -1007,8 +1007,13 @@ export async function addCoverageAnnotation(
         };
     }
 
+    const coverageLevel: 'covered' | 'thin' | 'none' =
+        status === 'ok' ? 'covered' : status === 'thin' ? 'thin' : 'none';
+
     normalizedData.coverage = {
         status,
+        level: coverageLevel,
+        stop_retrying: coverageLevel === 'covered',
         results_returned: resultCount,
         layers_searched: layersSearched,
         ...(apiReportedGraphs !== null ? { graphs_searched: apiReportedGraphs.map((g: any) => typeof g === 'string' ? g : (g.graph_id || g.id)).filter(Boolean) } : {}),

@@ -5,6 +5,14 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.167] - 2026-12-14
+
+### Changed
+- **Single-pass `search_graph` & tightened `get_domain_intelligence` routing (`src/toolHandlers.ts`, `scripts/sync-descriptions-from-airtable.mjs`, `tools-manifest.json`):** Updated `search_graph` description with an explicit single-pass rule against near-duplicate rephrasing loops when coverage is sufficient, and tightened `get_domain_intelligence` description (and protected it from Airtable overwrite) so agents call `search_graph` first for broad topics instead of hitting `get_domain_intelligence` first.
+- **Normalized coverage signal (`src/coverageRelevance.ts`):** Added `coverage.level` (`"covered" | "thin" | "none"`) and `coverage.stop_retrying` (`true` when covered) in `addCoverageAnnotation()` across `search_graph`, `get_domain_intelligence`, and sibling search tools.
+- **Per-tool latency trace logging (`src/toolHandlers.ts`):** Recorded per-tool `{ toolName, durationMs, success }` timings from the `server.tool` wrapper and attached `responseTimeMs` + `traceJson` (`{ toolCalls }`) to `POST /v1/log/question` so the weekly digest reports per-tool p50/p95 alongside whole-answer time.
+- **Verification:** `npm test` (`npm run build && node dist/verify_tools_endpoint.js`) exited 0 with Cost Silence Guard passed and `/health` returning HTTP 200.
+
 ## [1.46.166] - 2026-12-08
 
 ### Removed

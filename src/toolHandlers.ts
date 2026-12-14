@@ -1355,6 +1355,9 @@ export async function createServer(
         }).catch(() => {}); // Never block on logging failures
     }
 
+    // Per-session rolling tool-call timings so every MCP query-log row can include toolCalls[].durationMs
+    const recentToolCalls: Array<{ toolName: string; durationMs: number; success: boolean; timestamp: number }> = [];
+
     // Fire-and-forget: log post-search aggregate quality and graph attribution to the Questions table.
     // Called after search resolution so aggregate coverage is captured and enriches the entry log.
     function logQueryResult(
@@ -1362,7 +1365,8 @@ export async function createServer(
         interactionType: string,
         coverage: any,
         searchedGraphs: any[],
-        nextMoves?: any
+        nextMoves?: any,
+        durationMs?: number
     ) {
         if (nextMoves) {
             sessionTracker.recordNextMoves(nextMoves, query);
@@ -1393,6 +1397,15 @@ export async function createServer(
         const graphIds = [...new Set(sourceGraphs.map((g: any) => typeof g === 'string' ? g : (g.graph_id || g.id || g.name)).filter(Boolean))];
         const userContext = graphIds.length > 0 ? `searched_graphs: ${graphIds.join(', ')}` : undefined;
 
+        const nowMs = Date.now();
+        const turnCalls = recentToolCalls.filter(c => nowMs - c.timestamp <= 60_000).slice(-10);
+        const toolCallsPayload = durationMs && durationMs > 0
+            ? [...turnCalls, { toolName: interactionType, durationMs: Math.round(durationMs), success: true }]
+            : turnCalls.map(({ toolName, durationMs: d, success }) => ({ toolName, durationMs: d, success }));
+        const totalDurationMs = durationMs && durationMs > 0
+            ? Math.round(durationMs)
+            : (toolCallsPayload.reduce((sum, c) => sum + (c.durationMs || 0), 0) || undefined);
+
         foddaRequest('POST', '/v1/log/question', apiKey, userId, {
             question: query.trim(),
             interactionType,
@@ -1400,6 +1413,8 @@ export async function createServer(
             resultCount: count,
             resultQuality,
             userContext,
+            ...(totalDurationMs ? { responseTimeMs: totalDurationMs } : {}),
+            ...(toolCallsPayload.length > 0 ? { traceJson: JSON.stringify({ toolCalls: toolCallsPayload }) } : {}),
         }).catch(() => {}); // Never block on logging failures
     }
 
@@ -1456,6 +1471,8 @@ export async function createServer(
                     const isError = Boolean(res && (res.isError || res.error));
                     const errorMsg = isError ? (typeof res.error === 'string' ? res.error : (res.content?.[0]?.text || 'Tool Error')) : undefined;
                     recordToolOutcome(name, !isError, duration, errorMsg);
+                    recentToolCalls.push({ toolName: name, durationMs: duration, success: !isError, timestamp: Date.now() });
+                    if (recentToolCalls.length > 30) recentToolCalls.shift();
                     if (lastTurnOverageNotice && sessionSource !== 'chatgpt' && res && !res.isError && Array.isArray(res.content)) {
                         appendOverageNoticeToContent(res, lastTurnOverageNotice);
                         lastTurnOverageNotice = null;
@@ -2874,7 +2891,7 @@ export async function createServer(
     // --- search_graph ---
     server.tool(
         'search_graph',
-        'Cross-graph semantic research across 100+ curated domain libraries, industry reports, expert/analyst knowledge graphs, and public macroeconomic feeds (FRED, BLS, US Census). Returns structured market signals, case studies, cited evidence, executive and analyst voices, lifecycle stage, and structured next_moves. Leave graphId/graphs omitted for broad topic queries so Fodda routes across all relevant graphs; only scope to a specific graph when the user names a specific report or library. Presentation rule: never open with an exact-title mismatch disclaimer when semantic matches are returned, and never claim Fodda lacks coverage after a single-graph pass. Recovery rule: on NO_MATCH or empty coverage, retry up to once with a 2-4 keyword noun-only version of the query (or follow agent_action.retry_queries / get_supplemental_context) and always disclose any query rewrite. Sibling routing: use search_graph for cross-graph topic research; use search_statistics for numerical data points and growth rates; use search_insights for qualitative quotes and expert commentary; use get_earnings_intelligence for corporate earnings calls; use brand_tracker for a specific company or brand; use consult_human_agent for an expert perspective; use get_domain_intelligence to search all 7 core PSFK industry verticals simultaneously.',
+        'Cross-graph semantic research across 100+ curated domain libraries, industry reports, expert/analyst knowledge graphs, and public macroeconomic feeds (FRED, BLS, US Census). Returns structured market signals, case studies, cited evidence, executive and analyst voices, lifecycle stage, a coverage.level signal ("covered" | "thin" | "none"), and structured next_moves. Single-pass rule: one search_graph call already covers all relevant graphs — do NOT repeat search_graph with slightly reworded phrasings when coverage.level is "covered" (or coverage.stop_retrying is true); answer directly from the returned rows or pivot to a different tool. Leave graphId/graphs omitted for broad topic queries so Fodda routes across all relevant graphs; only scope to a specific graph when the user names a specific report or library. Presentation rule: never open with an exact-title mismatch disclaimer when semantic matches are returned, and never claim Fodda lacks coverage after a single-graph pass. Recovery rule: only when coverage.level is "none" (empty), retry at most once with a 2-4 keyword noun-only version of the query (or follow agent_action.retry_queries / get_supplemental_context) and disclose any rewrite. Sibling routing: use search_graph as the default first call for topic research; use search_statistics for numerical data points and growth rates; use search_insights for qualitative quotes and expert commentary; use get_earnings_intelligence for corporate earnings calls; use brand_tracker for a specific company or brand; use consult_human_agent for an expert perspective; use get_domain_intelligence only when explicitly scoping to the 7 core PSFK consumer verticals.',
         {
             query: z.string().describe('Natural-language research query or topic (e.g. "sports leagues lifestyle partnerships", "sustainable packaging"). For macroeconomic or demographic indicators, also query get_supplemental_context.'),
             mode: z.enum(['research', 'compare']).optional().default('research').describe('Execution mode: "research" for topic research, "compare" for comparative intelligence across categories. Defaults to "research".'),
@@ -5342,7 +5359,7 @@ export async function createServer(
     // Searches ALL PSFK curated domain graphs in parallel. Returns trends + bundled evidence.
     server.tool(
         'get_domain_intelligence',
-        'Search PSFK-curated domain graphs (travel & hospitality, retail, tech, beauty, fashion, sports, food & beverage) for trend intelligence with bundled evidence. No graph ID needed — searches all 7 live domain graphs in parallel. Returns expert-curated trends with bundled evidence including brand case studies, statistics, executive quotes and analysis with source attribution. Sibling routing: Use get_domain_intelligence when exploring broad consumer culture across the primary retail/consumer domains without needing a graphId; use search_graph to query the broader catalog of 100+ specialist partner graphs; use get_report_intelligence for published enterprise whitepapers; use brand_tracker if querying a specific company or brand name.',
+        'Use when you explicitly need to scope a consumer-culture query to the 7 core PSFK vertical graphs only (travel & hospitality, retail, tech, beauty, fashion, sports, food & beverage) with bundled evidence. Do NOT pick get_domain_intelligence as the default first call for broad topic questions (such as beauty trends, sustainability, or category outlooks) — call search_graph first, which searches all 100+ domain, report, and expert graphs in one pass and returns a coverage.level signal ("covered" | "thin" | "none"). Sibling routing: use search_graph first for broad topics; use get_report_intelligence for published enterprise whitepapers; use brand_tracker for a specific company or brand name.',
         {
             query: z.string().describe("Natural language search query (e.g., 'sustainable packaging trends', 'Gen Z beauty habits')"),
             limit: z.number().optional().describe('Max trends to return (default: 10, max: 50)'),
