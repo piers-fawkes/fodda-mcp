@@ -151,7 +151,8 @@ jobs:
           git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push -u origin "$BRIEF_BRANCH" --force-with-lease
 
           DIFF_STAT=$(git diff --stat origin/main..HEAD)
-          export DIFF_STAT
+          HEAD_SHA=$(git rev-parse HEAD)
+          export DIFF_STAT HEAD_SHA
 
           node -e '
             const fs = require("fs");
@@ -200,7 +201,8 @@ jobs:
               }
               fs.writeFileSync("/tmp/pr_url.txt", data.html_url);
               fs.writeFileSync("/tmp/pr_number.txt", String(data.number));
-              console.log("Opened PR:", data.html_url);
+              fs.writeFileSync("/tmp/pr_head_sha.txt", String(data.head?.sha || process.env.HEAD_SHA || ""));
+              console.log("Opened PR:", data.html_url, "head_sha:", data.head?.sha || process.env.HEAD_SHA || "");
             })();
           '
 
@@ -277,18 +279,21 @@ jobs:
             if (!payload.slack_channel || !payload.slack_thread_ts) process.exit(0);
 
             const summary = (fs.readFileSync("/tmp/build_summary.txt", "utf8") || "").trim().slice(0, 1400);
+            const taskPrefix = payload.task_id ? `[\`${payload.task_id}\`] ` : "";
             let bodyPayload;
 
             if (process.env.NO_CHANGES === "true") {
               bodyPayload = {
                 channel: payload.slack_channel,
                 thread_ts: payload.slack_thread_ts,
-                text: `ℹ️ *${process.env.REPO_NAME}* build finished with *no file changes* (<${process.env.RUN_URL}|build log>).\n\n${summary}`,
+                text: `${taskPrefix}ℹ️ *${process.env.REPO_NAME}* build finished with *no file changes* (<${process.env.RUN_URL}|build log>).\n\n${summary}`,
                 unfurl_links: false,
               };
             } else {
               const prUrl = fs.readFileSync("/tmp/pr_url.txt", "utf8").trim();
               const prNum = Number(fs.readFileSync("/tmp/pr_number.txt", "utf8").trim());
+              const headSha = fs.readFileSync("/tmp/pr_head_sha.txt", "utf8").trim();
+              const expiresAt = new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString();
               let qa = { verdict: "WARN", bullets: ["Inspect PR diff before merging."], promotion_candidate: null };
               try { qa = JSON.parse(fs.readFileSync("/tmp/qa_review.json", "utf8")); } catch {}
 
@@ -297,13 +302,16 @@ jobs:
               const promoLine = qa.promotion_candidate ? `\n💡 *Promotion candidate:* ${qa.promotion_candidate}` : "";
               const actionValue = JSON.stringify({
                 brief_id: payload.brief_id || `${payload.slack_channel}_${payload.slack_thread_ts}`,
+                ...(payload.task_id ? { task_id: payload.task_id } : {}),
                 repo: process.env.REPO_NAME,
                 pr_number: prNum,
                 pr_url: prUrl,
                 branch: payload.branchName,
+                head_sha: headSha,
+                expires_at: expiresAt,
               });
 
-              const headerText = `✅ *${process.env.REPO_NAME}* — Opened *<${prUrl}|PR #${prNum}>* on \`${payload.branchName}\` (<${process.env.RUN_URL}|build log>)`;
+              const headerText = `${taskPrefix}✅ *${process.env.REPO_NAME}* — Opened *<${prUrl}|PR #${prNum}>* on \`${payload.branchName}\` (<${process.env.RUN_URL}|build log>)`;
               const qaBlockText = `*${badge}*\n${qaLines}${promoLine}`;
               const fallbackText = `${headerText}\n\n${qaBlockText}\n\n${summary}`;
 
@@ -382,6 +390,7 @@ jobs:
             let payload = {};
             try { payload = JSON.parse(fs.readFileSync("/tmp/brief_payload.json", "utf8")); } catch {}
             if (!payload.slack_channel || !payload.slack_thread_ts || !process.env.SLACK_BOT_TOKEN) process.exit(0);
+            const taskPrefix = payload.task_id ? `[\`${payload.task_id}\`] ` : "";
             (async () => {
               await fetch("https://slack.com/api/chat.postMessage", {
                 method: "POST",
@@ -392,7 +401,7 @@ jobs:
                 body: JSON.stringify({
                   channel: payload.slack_channel,
                   thread_ts: payload.slack_thread_ts,
-                  text: `⚠️ *${process.env.REPO_NAME}* PR build failed or timed out (no PR opened). <${process.env.RUN_URL}|Inspect GitHub Actions log>.`,
+                  text: `${taskPrefix}⚠️ *${process.env.REPO_NAME}* PR build failed or timed out (no PR opened). <${process.env.RUN_URL}|Inspect GitHub Actions log>.`,
                   unfurl_links: false,
                 }),
               });
