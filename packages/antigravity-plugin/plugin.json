@@ -1,0 +1,33 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "fodda",
+  "displayName": "Fodda",
+  "version": "1.0.0",
+  "description": "Market, brand, and earnings intelligence grounded in 100+ expert knowledge graphs, authorized Human Agents, and live institutional data.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Track emerging consumer trends in retail and back them up with statistics and earnings signals",
+    "Find a Fodda Human Agent in brand strategy and consult them on pricing power vs. discounting",
+    "Compare executive commentary against Wall Street analyst questions on a public company's latest earnings"
+  ],
+  "author": {
+    "name": "Fodda",
+    "email": "support@fodda.ai",
+    "url": "https://www.fodda.ai"
+  },
+  "homepage": "https://www.fodda.ai",
+  "repository": "https://github.com/piers-fawkes/fodda-mcp",
+  "license": "MIT",
+  "keywords": [
+    "fodda",
+    "market intelligence",
+    "brand intelligence",
+    "consumer trends",
+    "earnings",
+    "research",
+    "knowledge graph",
+    "human agents",
+    "digital twins",
+    "strategy"
+  ]
+}
