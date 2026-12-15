@@ -19,3 +19,9 @@
 - **Zero-cost gates:** Triage/recon (`get_capabilities`) and blocked heavy-deliverable brief gates must bill **0 API calls**.
 - **Public repo host for CI:** `.github/workflows/eng-brief-reusable-{reader,planner,builder}.yml` are called by all Fodda repos via `workflow_call` — keep them secret-free and generic.
 - **Every change ships with:** `CHANGELOG.md` updated + real verification output stated.
+
+## Publishing (npm & MCP Registry)
+- **MCP Registry DNS auth:** The Ed25519 private key for `fodda.ai` lives at `~/.fodda-mcp-dns-key` (outside the repo). Refresh expired registry JWTs with:
+  `mcp-publisher login dns --domain fodda.ai --private-key "$(cat ~/.fodda-mcp-dns-key)"`
+  (Do **not** use the legacy ECDSA P-384 `fodda_mcp_registry_key.pem`, which fails against the Ed25519 DNS TXT record.)
+- **Registry-only sync:** Use `./scripts/publish_registry.sh --registry` when npm is already published and only `registry.modelcontextprotocol.io` needs syncing.
