@@ -51,8 +51,15 @@ async function runTests() {
 
     const parsed = JSON.parse(result.content[0].text);
     assert.strictEqual(parsed.candidates.length, 3, `Expected exactly 3 candidates matching limit: 3, got ${parsed.candidates.length}`);
-    assert.strictEqual(parsed.total_matches, 3, `Expected total_matches to be 3, got ${parsed.total_matches}`);
-    console.log('✅ Test 1 Passed: find_expert output sliced to limit (3 candidates out of 24 returned by API)');
+    assert.strictEqual(parsed.total_matches, 24, `Expected true upstream total_matches to be preserved (24), got ${parsed.total_matches}`);
+
+    const result8 = await findExpertTool.handler({
+        query: 'Which experts should I talk to about growing a consumer app from 40,000 to 400,000 users?',
+        limit: 8
+    });
+    const parsed8 = JSON.parse(result8.content[0].text);
+    assert.strictEqual(parsed8.candidates.length, 8, `Expected 8 candidates for limit: 8, got ${parsed8.candidates.length}`);
+    console.log('✅ Test 1 Passed: find_expert slices to requested limit (3 and 8) while preserving true total_matches (24)');
 
     // ---------------------------------------------------------------------------
     // Test 2: Vocabulary Routing Overrides for "creator economy"

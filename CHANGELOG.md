@@ -5,6 +5,13 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.168] - 2026-12-15
+
+### Changed
+- **`find_expert` v1.4.0 (`src/toolHandlers.ts`, `src/tools.ts`, `tools-manifest.json`):** Raised `limit` from `default(3) / max(3)` to `default(5) / max(10)`, preserved true upstream `total_matches` (plus `active_matches` / `on_request_matches`), added optional `profile` parameter for match-to-a-person mode (`POST /v1/experts/search` with 6s timeout & `match_reason` output), and added `specialist_agent` classification.
+- **`list_analysts` v1.3.0 (`src/toolHandlers.ts`, `src/tools.ts`, `tools-manifest.json`):** Added `compact: boolean` (calling `GET /v1/analysts?compact=true` and skipping `getHumanAgentsBookACallMap`), exposed `topics` on returned profiles, and fixed local `query` filtering to remove `outside_their_lane`, include `stances` and `topics`, and apply `stemToken()` + word-boundary matching for short tokens (`<= 3` chars).
+- **Verification:** `npm run build` (`sync-descriptions`, `generate-tools-manifest`, `tsc`, Cost Silence Guard) exited 0; `find_expert` limit/total_matches unit test passed (limits 3 and 8, preserved `total_matches: 24`).
+
 ## [1.46.167] - 2026-12-14
 
 ### Changed

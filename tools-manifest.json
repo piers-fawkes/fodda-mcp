@@ -207,7 +207,7 @@
         "claude",
         "grok-brand-context"
       ],
-      "description": "Use when seeking candidate AI-powered Human Agent (Digital Twin) expert models, Classic Agents, or Synthetic Analysts across specialized domains or research questions (e.g. 'Who has expertise in luxury retail?', 'Who should I ask about workplace aptitude tests and cognitive fatigue?', or 'What would consumer culture analysts say about this?'). Searches Fodda's catalog of 4,000+ domain specialists to return 2–3 ranked expert models with their analytical focus, methodology, credibility anchors, and expert ID for consultation via consult_human_agent or consult_analyst."
+      "description": "Use when seeking candidate AI-powered Human Agent (Digital Twin) expert models, Classic Agents, Specialist Agents, or Synthetic Analysts across specialized domains, research questions, or a person's bio/profile (e.g. 'Who has expertise in luxury retail?', 'Match experts to this speaker bio...'). Searches Fodda's catalog of 4,000+ domain specialists to return up to 10 ranked expert models with their analytical focus, methodology, credibility anchors, one-line match_reason, and expert ID for consultation via consult_human_agent or consult_analyst."
     },
     {
       "name": "generate_comms_plan",

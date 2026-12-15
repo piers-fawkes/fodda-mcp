@@ -51,7 +51,7 @@ import { buildResearcherInstruction } from './agents/fodda-researcher/index.js';
 import type { GraphContext } from './agents/fodda-researcher/index.js';
 import { buildEvidencePack, QuotaExhaustedError } from './linkedinEngine.js';
 import { runDeepResearch, cleanResearchQuery, fallbackSubThemes, extractRoutingTopic } from './deepResearch.js';
-import { addCoverageAnnotation, fetchSupplementalSuggest, generateNextMoves, generateConsultNextMoves, specificQueryTokens, rowMatchesQueryTokens, rowHasDirectTokenMatch, rowScore, TIER_NOMINAL_SCORE, resolveRowTier, computeTierFit, findCandidateExperts, type CandidateExpert } from './coverageRelevance.js';
+import { addCoverageAnnotation, fetchSupplementalSuggest, generateNextMoves, generateConsultNextMoves, specificQueryTokens, stemToken, rowMatchesQueryTokens, rowHasDirectTokenMatch, rowScore, TIER_NOMINAL_SCORE, resolveRowTier, computeTierFit, findCandidateExperts, type CandidateExpert } from './coverageRelevance.js';
 import { buildReportEditorialBriefing } from './reportBriefing.js';
 import { getHelpAnswer } from './helpService.js';
 import { generateToolGuide, getLiveGraphCount } from './toolGuide.js';
@@ -2419,8 +2419,9 @@ export async function createServer(
         'list_analysts',
         'Catalog and discover all expert personas available on Fodda across 4 categories: living Human Agents (practitioners with Human Agent models), C-Suite Agents (corporate executive lenses grounded in earnings), Classic Agents (historical thinkers), and Synthetic Analysts (domain specialists). Use when exploring available experts, finding who to consult for a specific topic, or inspecting available specialist deliverables. Sibling routing: This tool lists and filters agents; to initiate an interactive conversation with a chosen specialist, call consult_human_agent (for living experts) or consult_analyst (for synthetic/classic/C-suite personas); to search experts by query match, use find_expert. Returns an array of agent profiles with analyst_id, canonical_slug, name, role, agent_class, topics, consult_tool, and commissionable offerings.',
         {
-            category: z.enum(['all', 'human_agent', 'classic_agent', 'c_suite_agent', 'synthetic_agent']).optional().describe("Filter by agent category: 'human_agent' (Human Agent), 'classic_agent' (Classic Agent), 'c_suite_agent' (C-Suite Agent), 'synthetic_agent' (Synthetic Agent), or 'all' (default)."),
-            query: z.string().optional().describe("Optional natural language search query to filter analysts by lane, domain, expertise, or topics (e.g. 'streetwear', 'earnings', 'marketing')."),
+            category: z.enum(['all', 'human_agent', 'classic_agent', 'c_suite_agent', 'synthetic_agent', 'specialist_agent']).optional().describe("Filter by agent category: 'human_agent' (Human Agent), 'classic_agent' (Classic Agent), 'c_suite_agent' (C-Suite Agent), 'synthetic_agent' (Synthetic Agent), 'specialist_agent' (Specialist Agent), or 'all' (default)."),
+            query: z.string().optional().describe("Optional natural language search query to filter analysts by lane, domain, expertise, stances, or topics (e.g. 'streetwear', 'earnings', 'futurism philosophy')."),
+            compact: z.boolean().optional().default(false).describe("When true, returns a compact discovery index (analyst_id, name, category, role_title, stances, topics, consult_tool) instead of full bios and example questions — ~85% smaller context footprint."),
             stance: z.enum([
                 'Classical Theorist',
                 'Cultural Critic',
@@ -2434,12 +2435,17 @@ export async function createServer(
             userId: z.string().optional().describe('Optional expert user identifier or email. Automatically resolved from authenticated API key for expert accounts.')
         },
         { title: 'List Human Agents, C-Suite & Analysts', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        async ({ category, query, stance, userId: uid }) => {
+        async ({ category, query, compact, stance, userId: uid }) => {
             try {
                 const targetUserId = resolveUserId(userId, uid);
+                const compactParams = new URLSearchParams();
+                if (compact) compactParams.set('compact', 'true');
+                if (category && category !== 'all') compactParams.set('class', category);
+                if (stance) compactParams.set('stance', stance);
+                const analystsPath = compactParams.toString() ? `/v1/analysts?${compactParams.toString()}` : '/v1/analysts';
                 const [data, bookACallMap] = await Promise.all([
-                    foddaRequest('GET', '/v1/analysts', apiKey, targetUserId),
-                    getHumanAgentsBookACallMap(foddaRequest, apiKey, targetUserId)
+                    foddaRequest('GET', analystsPath, apiKey, targetUserId),
+                    compact ? Promise.resolve(new Map<string, any>()) : getHumanAgentsBookACallMap(foddaRequest, apiKey, targetUserId)
                 ]);
                 let analystsList: any[] = [];
                 if (Array.isArray(data)) {
@@ -2547,30 +2553,48 @@ export async function createServer(
                             pastEmployers: a.pastEmployers || a.past_employers || undefined
                         } : undefined;
 
-                        const enriched = {
-                            analyst_id: a.analyst_id || a.id || a.slug || a.name || '',
-                            name: cleanDisplayName(a.name),
-                            category: agentCategory,
-                            category_label: categoryLabel,
-                            ...(twinType ? { twin_type: twinType } : {}),
-                            type: agentCategory,
-                            consult_tool,
-                            is_verified_real_person: is_human,
-                            is_human_agent: is_human,
-                            is_classic_agent: is_classic,
-                            is_c_suite_agent: is_c_suite,
-                            stances: Array.isArray(a.stances) ? a.stances : (Array.isArray(a.Stances) ? a.Stances : []),
-                            ...(a.expertIn || a.expert_in || a.topic ? { expert_in: a.expertIn || a.expert_in || a.topic } : {}),
-                            ...(a.description ? { description: a.description } : {}),
-                            ...(a.askLine || a.what_they_offer || a.whatTheyOffer ? { what_they_offer: a.askLine || a.what_they_offer || a.whatTheyOffer } : {}),
-                            ...(a.exampleQueries || a.example_questions ? { example_questions: a.exampleQueries || a.example_questions } : {}),
-                            ...(a.blindSpots || a.outside_their_lane || a.outsideTheirLane ? { outside_their_lane: a.blindSpots || a.outside_their_lane || a.outsideTheirLane } : {}),
-                            ...(credentials ? { credentials } : {}),
-                            ...(book_a_call !== undefined ? { book_a_call } : {}),
-                            offerings: sanitizedOfferings,
-                            commissionable: hasOfferings,
-                            ...(!hasOfferings && !isScoped ? { note: `Analyst profile available for consultation (${consult_tool}); deliverables not yet commissionable.` } : {})
-                        };
+                        const topicsList: string[] = Array.isArray(a.topics)
+                            ? a.topics.filter(Boolean)
+                            : (Array.isArray(a.topic) ? a.topic.filter(Boolean) : (a.topic ? [String(a.topic)] : []));
+                        const stancesList: string[] = Array.isArray(a.stances) ? a.stances : (Array.isArray(a.Stances) ? a.Stances : []);
+
+                        const enriched = compact
+                            ? {
+                                analyst_id: a.analyst_id || a.id || a.slug || a.name || '',
+                                slug: a.slug || a.canonical_slug || a.analyst_id || a.id || '',
+                                name: cleanDisplayName(a.name),
+                                category: a.agent_class || a.category || agentCategory,
+                                role_title: a.role_title || a.roleTitle || undefined,
+                                topics: topicsList,
+                                stances: stancesList,
+                                ...(a.ask_line || a.askLine ? { ask_line: a.ask_line || a.askLine } : {}),
+                                consult_tool: a.consult_tool || consult_tool,
+                            }
+                            : {
+                                analyst_id: a.analyst_id || a.id || a.slug || a.name || '',
+                                name: cleanDisplayName(a.name),
+                                category: a.agent_class === 'specialist_agent' ? 'specialist_agent' : agentCategory,
+                                category_label: a.agent_class === 'specialist_agent' ? 'Specialist Agent' : categoryLabel,
+                                ...(twinType ? { twin_type: twinType } : {}),
+                                type: a.agent_class === 'specialist_agent' ? 'specialist_agent' : agentCategory,
+                                consult_tool,
+                                is_verified_real_person: is_human,
+                                is_human_agent: is_human,
+                                is_classic_agent: is_classic,
+                                is_c_suite_agent: is_c_suite,
+                                topics: topicsList,
+                                stances: stancesList,
+                                ...(a.expertIn || a.expert_in || a.topic ? { expert_in: a.expertIn || a.expert_in || a.topic } : {}),
+                                ...(a.description ? { description: a.description } : {}),
+                                ...(a.askLine || a.what_they_offer || a.whatTheyOffer ? { what_they_offer: a.askLine || a.what_they_offer || a.whatTheyOffer } : {}),
+                                ...(a.exampleQueries || a.example_questions ? { example_questions: a.exampleQueries || a.example_questions } : {}),
+                                ...(a.blindSpots || a.outside_their_lane || a.outsideTheirLane ? { outside_their_lane: a.blindSpots || a.outside_their_lane || a.outsideTheirLane } : {}),
+                                ...(credentials ? { credentials } : {}),
+                                ...(book_a_call !== undefined ? { book_a_call } : {}),
+                                offerings: sanitizedOfferings,
+                                commissionable: hasOfferings,
+                                ...(!hasOfferings && !isScoped ? { note: `Analyst profile available for consultation (${consult_tool}); deliverables not yet commissionable.` } : {})
+                            };
                         if (!seen.has(key)) {
                             seen.set(key, enriched);
                         } else {
@@ -2596,17 +2620,35 @@ export async function createServer(
                         });
                     }
 
-                    // Filter / rank by natural query if supplied
+                    // Filter / rank by natural query if supplied (stemmed + word-boundary for short tokens,
+                    // searching topics & stances, and NEVER matching inside outside_their_lane)
                     if (typeof query === 'string' && query.trim().length > 0) {
                         const qTokens = specificQueryTokens(query);
                         if (qTokens.length > 0) {
+                            const matchesToken = (corpus: string, token: string): boolean => {
+                                const t = token.toLowerCase();
+                                if (t.length <= 3) {
+                                    const rx = new RegExp(`(?:^|[^a-z0-9])${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9])`);
+                                    return rx.test(corpus);
+                                }
+                                const stem = stemToken(t);
+                                return corpus.includes(t) || (stem.length >= 4 && corpus.includes(stem));
+                            };
                             const scored = deduplicated.map(a => {
                                 const corpus = [
-                                    a.name, a.analyst_id, a.expert_in, a.description, a.what_they_offer, a.outside_their_lane
+                                    a.name,
+                                    a.analyst_id,
+                                    a.role_title,
+                                    Array.isArray(a.topics) ? a.topics.join(' ') : '',
+                                    Array.isArray(a.stances) ? a.stances.join(' ') : '',
+                                    a.expert_in,
+                                    a.description,
+                                    a.what_they_offer,
+                                    a.ask_line
                                 ].filter(Boolean).join(' ').toLowerCase();
                                 let matchCount = 0;
                                 for (const t of qTokens) {
-                                    if (corpus.includes(t)) matchCount++;
+                                    if (matchesToken(corpus, t)) matchCount++;
                                 }
                                 return { analyst: a, matchCount };
                             });
@@ -2637,10 +2679,11 @@ export async function createServer(
     // --- find_expert (Visible Expert Matching — Brief 3 & Expert Search API) ---
     server.tool(
         'find_expert',
-        "Use when seeking candidate AI-powered Human Agent (Digital Twin) expert models, Classic Agents, or Synthetic Analysts across specialized domains or research questions (e.g. 'Who has expertise in luxury retail?', 'Who should I ask about workplace aptitude tests and cognitive fatigue?', or 'What would consumer culture analysts say about this?'). Searches Fodda's catalog of 4,000+ domain specialists to return 2–3 ranked expert models with their analytical focus, methodology, credibility anchors, and expert ID for consultation via consult_human_agent or consult_analyst.",
+        "Use when seeking candidate AI-powered Human Agent (Digital Twin) expert models, Classic Agents, Specialist Agents, or Synthetic Analysts across specialized domains, research questions, or a person's bio/profile (e.g. 'Who has expertise in luxury retail?', 'Match experts to this speaker bio...'). Searches Fodda's catalog of 4,000+ domain specialists to return up to 10 ranked expert models with their analytical focus, methodology, credibility anchors, one-line match_reason, and expert ID for consultation via consult_human_agent or consult_analyst.",
         {
-            query: z.string().describe('The question, brief, topic, or situation to find candidate expert models for.'),
-            limit: z.number().optional().default(3).describe('Maximum candidate expert models to return (default: 3, max: 3).'),
+            query: z.string().optional().describe('The question, brief, topic, or situation to find candidate expert models for. Optional when `profile` or `stance` is provided.'),
+            profile: z.string().optional().describe("Optional person bio, speaker profile, or short background summary to match candidate experts against. When provided, uses semantic + lexical matching and returns a concise one-line match_reason per candidate."),
+            limit: z.number().optional().default(5).describe('Maximum candidate expert models to return (default: 5, max: 10).'),
             stance: z.enum([
                 'Classical Theorist',
                 'Cultural Critic',
@@ -2669,6 +2712,7 @@ export async function createServer(
                     credibility_anchor: z.string().nullable().optional(),
                     stances: z.array(z.string()).optional(),
                     reason: z.string().optional(),
+                    match_reason: z.string().optional(),
                     status: z.string().optional(),
                     search_ask_line: z.string().optional(),
                     why_matched: z.array(z.string()).optional(),
@@ -2676,32 +2720,64 @@ export async function createServer(
                 })).describe('Ranked candidate specialists'),
                 candidates: z.array(z.any()).optional().describe('Alias for results'),
                 on_request_experts: z.array(z.any()).optional().describe('Specialists available on request'),
-                total_matches: z.number().optional().describe('Total matches found'),
+                total_matches: z.number().optional().describe('Total matches found across the roster'),
+                active_matches: z.number().optional().describe('Total active matches found'),
+                on_request_matches: z.number().optional().describe('Total on-request matches found'),
                 next_step: z.string().optional().describe('Recommended next action'),
                 note: z.string().optional().describe('Guidance or referral note'),
                 related_knowledge_graphs: z.array(z.any()).optional().describe('Related graphs if no direct match')
             }
         } as any,
-        async ({ query, limit, stance, userId: uid }) => {
+        async ({ query = '', profile, limit, stance, userId: uid }) => {
             try {
-                const effectiveLimit = Math.min(Math.max(limit || 3, 1), 3);
+                const effectiveLimit = Math.min(Math.max(limit || 5, 1), 10);
                 const targetUserId = resolveUserId(userId, uid);
+                const cleanQuery = (query || '').trim();
+                const cleanProfile = (profile || '').trim();
+
+                if (!cleanQuery && !cleanProfile && !stance) {
+                    return {
+                        content: [{
+                            type: 'text' as const,
+                            text: JSON.stringify({
+                                query: '',
+                                results: [],
+                                candidates: [],
+                                total_matches: 0,
+                                note: 'Provide at least one of `query`, `profile`, or `stance` to search for candidate experts.'
+                            }, null, 2)
+                        }]
+                    };
+                }
 
                 let apiData: any = null;
                 let usedApi = false;
 
                 try {
                     let timer: NodeJS.Timeout | undefined;
+                    const timeoutMs = cleanProfile ? 6000 : 3000;
                     const timeoutPromise = new Promise((_, reject) => {
-                        timer = setTimeout(() => reject(new Error('Expert search API timed out (>3s)')), 3000);
+                        timer = setTimeout(() => reject(new Error(`Expert search API timed out (>${timeoutMs}ms)`)), timeoutMs);
                     });
-                    const stanceParam = stance ? `&stance=${encodeURIComponent(stance)}` : '';
-                    const fetchPromise = foddaRequest(
-                        'GET',
-                        `/v1/experts/search?q=${encodeURIComponent(query)}&limit=${effectiveLimit}${stanceParam}`,
-                        apiKey,
-                        targetUserId
-                    );
+                    const fetchPromise = cleanProfile
+                        ? foddaRequest(
+                              'POST',
+                              '/v1/experts/search',
+                              apiKey,
+                              targetUserId,
+                              {
+                                  ...(cleanQuery ? { query: cleanQuery } : {}),
+                                  profile: cleanProfile,
+                                  limit: effectiveLimit,
+                                  ...(stance ? { stance } : {}),
+                              }
+                          )
+                        : foddaRequest(
+                              'GET',
+                              `/v1/experts/search?q=${encodeURIComponent(cleanQuery)}&limit=${effectiveLimit}${stance ? `&stance=${encodeURIComponent(stance)}` : ''}`,
+                              apiKey,
+                              targetUserId
+                          );
                     const response = await Promise.race([fetchPromise, timeoutPromise]).finally(() => {
                         if (timer) clearTimeout(timer);
                     });
@@ -2722,13 +2798,15 @@ export async function createServer(
                         const category = r.agent_class || 'human_agent';
                         const statusRaw = (r.status || '').toLowerCase().trim();
                         const isOnRequest = statusRaw === 'unclaimed' || statusRaw === 'on request' || statusRaw === 'on_request';
-                        const consultTool = (category === 'classic_agent' || category === 'synthetic_agent' || category === 'c_suite_agent')
+                        const consultTool = (category === 'classic_agent' || category === 'synthetic_agent' || category === 'c_suite_agent' || category === 'specialist_agent')
                             ? 'consult_analyst'
                             : ((category === 'human_agent' || isOnRequest) ? 'consult_human_agent' : (r.consult_tool || 'consult_analyst'));
 
                         const catLower = (category || '').toLowerCase();
-                        let kind: 'active Human Agent' | 'On-Request Human Agent' | 'synthetic analyst' | 'C-Suite Agent' | 'Classic Agent';
-                        if (catLower.includes('c_suite')) {
+                        let kind: 'active Human Agent' | 'On-Request Human Agent' | 'synthetic analyst' | 'C-Suite Agent' | 'Classic Agent' | 'Specialist Agent';
+                        if (catLower.includes('specialist')) {
+                            kind = 'Specialist Agent';
+                        } else if (catLower.includes('c_suite')) {
                             kind = 'C-Suite Agent';
                         } else if (catLower.includes('classic')) {
                             kind = 'Classic Agent';
@@ -2752,9 +2830,10 @@ export async function createServer(
                             consult_tool: consultTool,
                             credibility_anchor: r.credibility_anchor || r.credibilityAnchor || null,
                             stances: Array.isArray(r.stances) ? r.stances : [],
-                            reason: Array.isArray(r.why_matched) && r.why_matched.length > 0
+                            reason: r.match_reason || (Array.isArray(r.why_matched) && r.why_matched.length > 0
                                 ? `covers ${r.why_matched.join(', ')} directly`
-                                : realIntro,
+                                : realIntro),
+                            ...(r.match_reason ? { match_reason: r.match_reason } : {}),
                             out_of_lane: false
                         };
 
@@ -2776,21 +2855,26 @@ export async function createServer(
 
                     const rawResults: any[] = apiData.results || [];
                     const results = rawResults.slice(0, effectiveLimit).map(formatCandidate);
-                    
+
                     const rawOnRequest: any[] = apiData.on_request_experts || [];
                     const onRequestExperts = rawOnRequest.slice(0, effectiveLimit).map(formatCandidate);
 
                     const relatedGraphs = Array.isArray(apiData.related_knowledge_graphs) ? apiData.related_knowledge_graphs : [];
 
                     const payload: any = {
-                        query,
+                        query: cleanQuery || cleanProfile.slice(0, 140),
+                        ...(apiData.mode ? { mode: apiData.mode } : {}),
                         results,
                         candidates: results,
                     };
                     if (onRequestExperts.length > 0) {
                         payload.on_request_experts = onRequestExperts;
                     }
-                    payload.total_matches = results.length + onRequestExperts.length;
+                    payload.total_matches = typeof apiData.total_matches === 'number'
+                        ? apiData.total_matches
+                        : (results.length + onRequestExperts.length);
+                    if (typeof apiData.active_matches === 'number') payload.active_matches = apiData.active_matches;
+                    if (typeof apiData.on_request_matches === 'number') payload.on_request_matches = apiData.on_request_matches;
 
                     if (results.length === 0 && onRequestExperts.length === 0) {
                         payload.note = relatedGraphs.length > 0
