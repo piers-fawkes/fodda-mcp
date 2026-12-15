@@ -5,6 +5,12 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.169] - 2026-12-15
+
+### Changed
+- **Read-only `userContext` injection on `/claude` scoped connector (`src/systemPrompt.ts`):** Updated `buildSystemPrompt()` so `accountProfile.userContext` (`Users.userContext`, populated via Focused Mode onboarding in Fodda App) injects the `USER RESEARCH PROFILE` block on `sessionSource === 'claude'`. Kept `accountProfile.accountContext` and `personaBlock` suppressed on `/claude`, kept `/chatgpt` `server_instructions` byte-identical (both `userContext` and `accountContext` suppressed), and preserved existing read-only tool scopes (27 tools on `/claude` and `/chatgpt`, no profile-write tools added).
+- **Verification:** `npm run build` exited 0 (`[Cost Silence Guard Passed]`); compiled `dist/systemPrompt.js` + `dist/index.js` assertions passed for `/claude` (`userContext` injected, `accountContext`/`personaBlock` suppressed), `/chatgpt` (byte-identical with/without profile), `/mcp` (both injected), and tool-scope read-only checks.
+
 ## [1.46.168] - 2026-12-15
 
 ### Changed

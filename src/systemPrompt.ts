@@ -703,14 +703,20 @@ export function buildSystemPrompt(
         }
     }
 
-    // Build user research profile block from persisted context (suppressed on scoped connectors to avoid leaking private client data into public server instructions)
+    // Build user research profile block from persisted context.
+    // On /chatgpt, suppress completely to preserve byte-identical approved server_instructions.
+    // On /claude, allow read-only userContext (Users.userContext) so Focused Mode Research Profiles carry over, while keeping accountContext suppressed.
     let userContextBlock = '';
-    if (!isScopedConnector && (accountProfile?.userContext || accountProfile?.accountContext)) {
+    const allowUserContext = !isScopedConnector || sessionSource === 'claude';
+    const allowAccountContext = !isScopedConnector;
+    const includeUserContext = allowUserContext && Boolean(accountProfile?.userContext);
+    const includeAccountContext = allowAccountContext && Boolean(accountProfile?.accountContext);
+    if (includeUserContext || includeAccountContext) {
         const contextParts: string[] = [];
-        if (accountProfile.userContext) {
+        if (includeUserContext && accountProfile?.userContext) {
             contextParts.push(`User Profile: ${accountProfile.userContext}`);
         }
-        if (accountProfile.accountContext) {
+        if (includeAccountContext && accountProfile?.accountContext) {
             contextParts.push(`Company Context: ${accountProfile.accountContext}`);
         }
         userContextBlock = `\n\nUSER RESEARCH PROFILE (persisted across sessions — use this to frame all responses):\n${contextParts.join('\n')}\nWhen \`_account.userContext\` is present in graph discovery, use it to calibrate response depth, prioritize relevant commercial evidence, and align with the user's recent strategic focus.`;
