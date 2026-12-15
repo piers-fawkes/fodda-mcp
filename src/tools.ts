@@ -124,5 +124,6 @@ export const TOOL_VERSIONS = {
     verify_market_claim: "1.0.0",
     get_intelligence_dossier: "1.0.0",
     generate_comms_plan: "1.3.0",
+    mint_onboarding_magic_link: "1.0.0",
 };
 

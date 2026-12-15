@@ -16,6 +16,7 @@ export interface StoredSession {
     /** SHA-256 of the session owner's API key. Raw keys are never persisted. */
     apiKeyHash?: string;
     userId: string;
+    clerkUserId?: string | undefined;
     source?: string | undefined;
     clientSlug?: string | undefined;
     offeringSlug?: string | undefined;
@@ -26,6 +27,7 @@ export interface StoredSession {
 export interface StoredOAuthToken {
     apiKey: string;
     userId: string;
+    clerkUserId?: string;
     expiresAt: number;
 }
 
@@ -83,20 +85,25 @@ function deriveOAuthCacheKey(rawToken: string): Buffer {
     return Buffer.from(crypto.hkdfSync('sha256', Buffer.from(rawToken), Buffer.from('fodda-mcp-oauth-cache'), Buffer.from('v2'), 32));
 }
 
-export function encryptOAuthPayload(rawToken: string, plain: { apiKey: string; userId: string }, expiresAt: number): EncryptedOAuthDoc {
+export function encryptOAuthPayload(rawToken: string, plain: { apiKey: string; userId: string; clerkUserId?: string }, expiresAt: number): EncryptedOAuthDoc {
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', deriveOAuthCacheKey(rawToken), iv);
     const ct = Buffer.concat([cipher.update(JSON.stringify(plain), 'utf8'), cipher.final()]);
     return { v: 2, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), ct: ct.toString('base64'), expiresAt };
 }
 
-export function decryptOAuthPayload(rawToken: string, doc: EncryptedOAuthDoc): { apiKey: string; userId: string } | null {
+export function decryptOAuthPayload(rawToken: string, doc: EncryptedOAuthDoc): { apiKey: string; userId: string; clerkUserId?: string } | null {
     try {
         const decipher = crypto.createDecipheriv('aes-256-gcm', deriveOAuthCacheKey(rawToken), Buffer.from(doc.iv, 'base64'));
         decipher.setAuthTag(Buffer.from(doc.tag, 'base64'));
         const pt = Buffer.concat([decipher.update(Buffer.from(doc.ct, 'base64')), decipher.final()]).toString('utf8');
         const parsed = JSON.parse(pt);
-        return parsed && typeof parsed.apiKey === 'string' ? { apiKey: parsed.apiKey, userId: String(parsed.userId || '') } : null;
+        if (!parsed || typeof parsed.apiKey !== 'string') return null;
+        return {
+            apiKey: parsed.apiKey,
+            userId: String(parsed.userId || ''),
+            ...(typeof parsed.clerkUserId === 'string' && parsed.clerkUserId ? { clerkUserId: parsed.clerkUserId } : {}),
+        };
     } catch {
         return null;
     }
@@ -164,7 +171,8 @@ export async function storeOAuthToken(
     rawToken: string,
     apiKey: string,
     userId: string,
-    ttlMs: number = oauthCacheTtlMs(rawToken)
+    ttlMs: number = oauthCacheTtlMs(rawToken),
+    clerkUserId?: string
 ): Promise<void> {
     if (ttlMs <= 0) return;
     const tokenHash = hashOAuthToken(rawToken);
@@ -174,13 +182,14 @@ export async function storeOAuthToken(
         const now = Date.now();
         for (const [k, v] of l1OAuthCache) if (v.expiresAt <= now) l1OAuthCache.delete(k);
     }
-    l1OAuthCache.set(tokenHash, { apiKey, userId, expiresAt });
+    const payload = { apiKey, userId, ...(clerkUserId ? { clerkUserId } : {}) };
+    l1OAuthCache.set(tokenHash, { ...payload, expiresAt });
 
     const firestore = getDb();
     if (!firestore) return;
 
     try {
-        await firestore.collection(OAUTH_TOKENS_COLLECTION).doc(tokenHash).set(encryptOAuthPayload(rawToken, { apiKey, userId }, expiresAt));
+        await firestore.collection(OAUTH_TOKENS_COLLECTION).doc(tokenHash).set(encryptOAuthPayload(rawToken, payload, expiresAt));
     } catch (err: any) {
         console.warn(`[sessionStore] Failed to persist OAuth token to Firestore:`, err?.message);
     }
@@ -249,6 +258,7 @@ export async function storeSession(
     data: {
         apiKey: string;
         userId: string;
+        clerkUserId?: string | undefined;
         source?: string | undefined;
         clientSlug?: string | undefined;
         offeringSlug?: string | undefined;
@@ -262,6 +272,7 @@ export async function storeSession(
         apiKey: '', // never persist the raw key (also blanks legacy docs on merge)
         apiKeyHash: data.apiKey ? hashSessionKey(data.apiKey) : (existing?.apiKeyHash || ''),
         userId: data.userId,
+        clerkUserId: data.clerkUserId || existing?.clerkUserId || '',
         source: data.source || existing?.source || '',
         clientSlug: data.clientSlug || existing?.clientSlug || '',
         offeringSlug: data.offeringSlug || existing?.offeringSlug || '',

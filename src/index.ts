@@ -13,6 +13,7 @@ import { initPricingCache } from './pricingCache.js';
 import { getCacheStats } from './queryCache.js';
 import { MCP_SERVER_VERSION } from './tools.js';
 import { createServer } from './toolHandlers.js';
+import { checkFounderCaller, FOUNDER_ONLY_TOOLS } from './founderAuth.js';
 // NOTE: client-side trial counting (checkTrialLimit/incrementTrialUsage) is retired —
 // individual trial accounts are now metered server-side by the API and surfaced
 // reactively via errorHandling.ts (TRIAL_EXHAUSTED). Only the type is still used.
@@ -1220,6 +1221,9 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
             if (cachedOAuth?.apiKey) {
                 (req as any).__resolvedApiKey = cachedOAuth.apiKey;
                 (req as any).__resolvedUserId = cachedOAuth.userId || 'oauth_user';
+                if (cachedOAuth.clerkUserId) {
+                    (req as any).__resolvedClerkUserId = cachedOAuth.clerkUserId;
+                }
             } else {
                 // Attempt Clerk JWT → Fodda API key resolution
                 try {
@@ -1231,9 +1235,13 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
                     if (resolveResp.data?.api_key) {
                         const resKey = resolveResp.data.api_key;
                         const resUser = resolveResp.data.user_id || 'oauth_user';
+                        const resClerkUserId = typeof resolveResp.data.clerk_user_id === 'string' ? resolveResp.data.clerk_user_id : undefined;
                         (req as any).__resolvedApiKey = resKey;
                         (req as any).__resolvedUserId = resUser;
-                        await storeOAuthToken(rawBearer, resKey, resUser);
+                        if (resClerkUserId) {
+                            (req as any).__resolvedClerkUserId = resClerkUserId;
+                        }
+                        await storeOAuthToken(rawBearer, resKey, resUser, undefined, resClerkUserId);
                     } else {
                         return sendAuth401(res, {
                             offeringSlug,
@@ -1287,6 +1295,7 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
         // Priority: resolved OAuth key → X-API-Key header → Authorization Bearer (if non-Clerk sk_live_/sk_trial_) → internal service key → resolved token key → query string (fallback).
         const resolvedOAuthKey = (req as any).__resolvedApiKey || '';
         const resolvedOAuthUser = (req as any).__resolvedUserId || '';
+        const resolvedClerkUserId = (req as any).__resolvedClerkUserId || '';
 
         const apiKey = isSpt ? '' : (resolvedOAuthKey
             || (req.headers['x-api-key'] as string)
@@ -1329,6 +1338,31 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
         const isClaudeUa = userAgent.includes('claude') || userAgent.includes('anthropic');
         const source = isInternalTest ? 'mcp-internal-test' : (rawSource || (isChatGptUa ? 'chatgpt' : (isClaudeUa ? 'claude' : defaultSource)));
         const jsonRpcId = (req.body && typeof req.body === 'object' && 'id' in req.body) ? (req.body as any).id : null;
+
+        // Fail-closed transport-level gate for founder-only tools:
+        // Reject direct tools/call invocations for non-founder callers with HTTP 403 before
+        // reaching MCP tool execution or making any upstream Fodda API call.
+        const rpcMessages = Array.isArray(req.body) ? req.body : (req.body && typeof req.body === 'object' ? [req.body] : []);
+        const callsFounderOnlyTool = rpcMessages.some(
+            (msg: any) => msg?.method === 'tools/call' && typeof msg?.params?.name === 'string' && FOUNDER_ONLY_TOOLS.has(msg.params.name)
+        );
+        if (callsFounderOnlyTool) {
+            const founderCheck = checkFounderCaller({
+                userId,
+                clerkUserId: resolvedClerkUserId,
+                identityTrusted,
+            });
+            if (!founderCheck.allowed) {
+                return res.status(403).json({
+                    jsonrpc: '2.0',
+                    id: jsonRpcId,
+                    error: {
+                        code: -32003,
+                        message: 'Forbidden: unauthorized caller',
+                    },
+                });
+            }
+        }
 
         // Per-credential rate limit (per instance). Internal service traffic is exempt.
         if (apiKey && !isInternalAuth) {
@@ -1423,7 +1457,8 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
                     effectiveAllowedTools,
                     effectiveSessionSource,
                     effectiveClientSlug,
-                    identityTrusted && effectiveUserId === userId
+                    identityTrusted && effectiveUserId === userId,
+                    resolvedClerkUserId || stored.clerkUserId || undefined
                 );
 
                 transport = new StreamableHTTPServerTransport({
@@ -1443,6 +1478,7 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
                 storeSession(sessionId, {
                     apiKey: effectiveApiKey,
                     userId: effectiveUserId,
+                    clerkUserId: resolvedClerkUserId || stored.clerkUserId || undefined,
                     source: effectiveSessionSource,
                     clientSlug: effectiveClientSlug,
                     offeringSlug: sessionOffering,
@@ -1507,7 +1543,7 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
                     ? (((m: any, p: any, _k: any, u: any, b?: any, r?: any, _s?: any, sptArg?: any) => foddaRequest(m, p, sptArg ? '' : internalKey, u, b, r, isInternalTest ? 'mcp-internal-test' : 'spt', sptArg, clientSlug || undefined)) as typeof foddaRequest)
                     : (((m: any, p: any, k: any, u: any, b?: any, r?: any) => foddaRequest(m, p, k, u, b, r, source || undefined, undefined, clientSlug || undefined)) as typeof foddaRequest);
                 const effectiveSessionSource = source || clientSlug || declaredClientSlug || undefined;
-                const server = await createServer(apiKey, userId, boundFoddaRequest, waverunnerRequest, storeWidget, getServiceUrl, entryId, sptInfo ?? undefined, allowedTools, effectiveSessionSource, clientSlug || declaredClientSlug || undefined, identityTrusted);
+                const server = await createServer(apiKey, userId, boundFoddaRequest, waverunnerRequest, storeWidget, getServiceUrl, entryId, sptInfo ?? undefined, allowedTools, effectiveSessionSource, clientSlug || declaredClientSlug || undefined, identityTrusted, resolvedClerkUserId || undefined);
                 transport = new StreamableHTTPServerTransport({
                     sessionIdGenerator: () => crypto.randomUUID(),
                     onsessioninitialized: (sid) => {
@@ -1523,6 +1559,7 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
                             storeSession(sid, {
                                 apiKey,
                                 userId,
+                                clerkUserId: resolvedClerkUserId || undefined,
                                 source: source || '',
                                 clientSlug: clientSlug || '',
                                 offeringSlug: offeringSlug || '',
@@ -1581,7 +1618,7 @@ app.all(['/mcp', '/brand-intelligence', '/topic-research', '/deep-research', '/e
                     ? (((m: any, p: any, _k: any, u: any, b?: any, r?: any, _s?: any, sptArg?: any) => foddaRequest(m, p, sptArg ? '' : internalKey, u, b, r, isInternalTest ? 'mcp-internal-test' : 'spt', sptArg, clientSlug || undefined)) as typeof foddaRequest)
                     : (((m: any, p: any, k: any, u: any, b?: any, r?: any) => foddaRequest(m, p, k, u, b, r, source || undefined, undefined, clientSlug || undefined)) as typeof foddaRequest);
                 const effectiveSessionSource = source || clientSlug || declaredClientSlug || undefined;
-                const server = await createServer(apiKey, userId, boundFoddaRequest, waverunnerRequest, storeWidget, getServiceUrl, entryId, sptInfo ?? undefined, allowedTools, effectiveSessionSource, clientSlug || declaredClientSlug || undefined, identityTrusted);
+                const server = await createServer(apiKey, userId, boundFoddaRequest, waverunnerRequest, storeWidget, getServiceUrl, entryId, sptInfo ?? undefined, allowedTools, effectiveSessionSource, clientSlug || declaredClientSlug || undefined, identityTrusted, resolvedClerkUserId || undefined);
                 transport = new StreamableHTTPServerTransport();
                 await server.connect(transport as any);
             }

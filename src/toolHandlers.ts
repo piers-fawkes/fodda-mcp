@@ -47,6 +47,7 @@ import { chargeQuery, boundedChargeQuery, getQueryPricing, getToolCostSummary, F
 import { callOutputSkills, buildSkillInput, discoverSkillTools, executeSkillTool, mapSkillError } from './skillClient.js';
 import type { SkillConfig, SkillResult, DiscoveredSkill } from './skillClient.js';
 import { createSessionTracker, postToSlack } from './sessionTracker.js';
+import { checkFounderCaller, redactSecrets } from './founderAuth.js';
 import { buildResearcherInstruction } from './agents/fodda-researcher/index.js';
 import type { GraphContext } from './agents/fodda-researcher/index.js';
 import { buildEvidencePack, QuotaExhaustedError } from './linkedinEngine.js';
@@ -904,11 +905,20 @@ export async function createServer(
     // true only when the transport resolved the identity itself (OAuth / connection token /
     // internal caller). Header- or query-asserted identities are attribution hints only.
     initialIdentityTrusted: boolean = false,
+    initialClerkUserId?: string,
 ): Promise<McpServer> {
     // Session-mutable credentials — allow pre-auth onboarding tools to store provisioned keys/email
     let apiKey = initialApiKey;
     let userId = initialUserId;
     let identityTrusted = initialIdentityTrusted;
+
+    // Immutable founder eligibility captured strictly from transport-verified initial auth
+    // (never upgraded by mid-session onboarding credential mutations).
+    const founderAuth = checkFounderCaller({
+        userId: initialUserId,
+        clerkUserId: initialClerkUserId,
+        identityTrusted: initialIdentityTrusted,
+    });
 
     const storeSessionCredentials = (newKey?: string, newUserId?: string) => {
         if (newKey && typeof newKey === 'string' && newKey.trim()) {
@@ -11378,11 +11388,163 @@ export async function createServer(
         }
     );
 
+    // ── Founder-only: Mint 1-click context-seeded onboarding magic link ──────
+    // Hidden from tools/list for non-founders (disabled immediately below) AND
+    // fail-closed inside the handler itself (never calls Fodda API if unauthorized).
+    const mintOnboardingMagicLinkTool = server.tool(
+        'mint_onboarding_magic_link',
+        'Founder-only tool to mint a 1-click context-seeded onboarding magic link (https://app.fodda.ai/start/<id>) for a prospect, partner, or Human Agent candidate. Accepts recipient identity (email required), call context, pre-seeded starter prompts/experts/graphs, attribution metadata, and TTL (default 168h, max 336h). Returns the clean opaque URL and expiry.',
+        {
+            identity: z.object({
+                email: z.string().email().describe('Recipient email address (required)'),
+                name: z.string().optional().describe('Recipient full name'),
+                title: z.string().optional().describe('Recipient job title'),
+                company: z.string().optional().describe('Recipient company name'),
+                domain: z.string().optional().describe('Recipient company domain (e.g. company.com)'),
+                industry: z.string().optional().describe('Recipient industry'),
+            }).describe('Recipient identity — email is required'),
+            call_context: z.object({
+                focus_areas: z.array(z.string()).max(12).optional().describe('Up to 12 focus areas discussed'),
+                detected_stack: z.array(z.string()).max(16).optional().describe('Up to 16 tools/platforms in their stack'),
+                open_questions: z.array(z.string()).max(10).optional().describe('Up to 10 open questions from the call'),
+                call_summary: z.string().optional().describe('Concise 1-3 sentence summary of the call or thread'),
+            }).optional().describe('Optional structured context from a founder call or thread'),
+            preseed: z.object({
+                starter_prompts: z.array(z.string()).max(5).optional().describe('1-3 natural conversational starter prompts anchored on indexed Fodda assets'),
+                suggested_experts: z.array(z.string()).max(10).optional().describe('Relevant Fodda Human Agents or Classic Agents'),
+                recommended_graphs: z.array(z.string()).max(10).optional().describe('Relevant Fodda graph IDs (e.g. tech, retail, earnings_intelligence, psfk_trends)'),
+            }).optional().describe('Optional pre-seeded prompts, experts, and graphs'),
+            attribution: z.object({
+                origin: z.string().optional().describe('Attribution origin (e.g. call_followup, founder_invite)'),
+                fireflies_call_id: z.string().optional().describe('Optional Fireflies call ID'),
+                streak_box_key: z.string().optional().describe('Optional Streak CRM box key'),
+                intent: z.array(z.string()).optional().describe('Optional intent tags'),
+            }).optional().describe('Optional attribution metadata (invited_by is always set server-side)'),
+            ttl_hours: z.number().int().min(1).max(336).optional().describe('Link lifetime in hours (default 168, max 336)'),
+        },
+        {
+            title: 'Mint Onboarding Magic Link',
+            readOnlyHint: false,
+            destructiveHint: false,
+            idempotentHint: false,
+            openWorldHint: false,
+        },
+        async ({ identity, call_context, preseed, attribution, ttl_hours }: any) => {
+            // Hard fail-closed founder check — never call Fodda API for non-founders.
+            const auth = checkFounderCaller({
+                userId: initialUserId,
+                clerkUserId: initialClerkUserId,
+                identityTrusted: initialIdentityTrusted,
+            });
+            if (!auth.allowed || !auth.verifiedEmail) {
+                return {
+                    isError: true,
+                    content: [{
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                            error: 'Forbidden: unauthorized caller',
+                            code: 'FORBIDDEN',
+                            status: 403,
+                        }),
+                    }],
+                };
+            }
+
+            const email = typeof identity?.email === 'string' ? identity.email.trim() : '';
+            if (!email || !email.includes('@')) {
+                return {
+                    isError: true,
+                    content: [{
+                        type: 'text' as const,
+                        text: JSON.stringify({ error: 'identity.email is required and must be a valid email address.' }),
+                    }],
+                };
+            }
+
+            const effectiveTtl = typeof ttl_hours === 'number' && Number.isFinite(ttl_hours)
+                ? Math.min(336, Math.max(1, Math.round(ttl_hours)))
+                : 168;
+
+            // Force attribution.invited_by server-side from verified caller email (never trust LLM input).
+            const sanitizedAttribution: Record<string, any> = {
+                origin: (typeof attribution?.origin === 'string' && attribution.origin.trim())
+                    ? attribution.origin.trim()
+                    : 'call_followup',
+                invited_by: auth.verifiedEmail,
+            };
+            if (typeof attribution?.fireflies_call_id === 'string' && attribution.fireflies_call_id.trim()) {
+                sanitizedAttribution.fireflies_call_id = attribution.fireflies_call_id.trim();
+            }
+            if (typeof attribution?.streak_box_key === 'string' && attribution.streak_box_key.trim()) {
+                sanitizedAttribution.streak_box_key = attribution.streak_box_key.trim();
+            }
+            if (Array.isArray(attribution?.intent) && attribution.intent.length > 0) {
+                sanitizedAttribution.intent = attribution.intent;
+            }
+
+            const payload: Record<string, any> = {
+                identity: {
+                    ...identity,
+                    email,
+                },
+                attribution: sanitizedAttribution,
+                ttl_hours: effectiveTtl,
+            };
+            if (call_context && typeof call_context === 'object') {
+                payload.call_context = call_context;
+            }
+            if (preseed && typeof preseed === 'object') {
+                payload.preseed = preseed;
+            }
+
+            try {
+                const res = await foddaRequest('POST', '/v1/onboarding/magic-link', apiKey, auth.verifiedEmail, payload);
+                return {
+                    content: [{
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                            url: res?.url,
+                            expires_at: res?.expires_at,
+                            ttl_hours: res?.ttl_hours ?? effectiveTtl,
+                        }, null, 2),
+                    }],
+                };
+            } catch (err: any) {
+                const rawMsg = err?.response?.data?.error?.message
+                    || err?.response?.data?.message
+                    || err?.message
+                    || 'Failed to mint onboarding magic link';
+                const safeMsg = redactSecrets(String(rawMsg));
+                const status = err?.response?.status;
+                return {
+                    isError: true,
+                    content: [{
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                            error: safeMsg,
+                            ...(status ? { status } : {}),
+                        }),
+                    }],
+                };
+            }
+        }
+    );
+
+    // Hide founder-only tool from tools/list for every non-founder session.
+    if (!founderAuth.allowed && typeof (mintOnboardingMagicLinkTool as any)?.disable === 'function') {
+        (mintOnboardingMagicLinkTool as any).disable();
+    }
+
 
     if (allowedTools && (Array.isArray(allowedTools) ? allowedTools.length > 0 : allowedTools.size > 0)) {
         const allowedSet = allowedTools instanceof Set ? allowedTools : new Set(allowedTools);
         const registered = (server as any)._registeredTools || {};
         for (const [name, tool] of Object.entries(registered)) {
+            // Keep founder-only tools visible on scoped endpoints (e.g. /claude, /chatgpt)
+            // ONLY when the caller is a verified founder.
+            if (name === 'mint_onboarding_magic_link' && founderAuth.allowed) {
+                continue;
+            }
             if (!allowedSet.has(name)) {
                 if (typeof (tool as any).disable === 'function') {
                     (tool as any).disable();

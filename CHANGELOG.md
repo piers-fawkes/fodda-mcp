@@ -5,6 +5,14 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.170] - 2026-12-15
+
+### Added
+- **Founder-only `mint_onboarding_magic_link` MCP tool (`src/founderAuth.ts`, `src/toolHandlers.ts`, `src/index.ts`, `src/foddaClient.ts`, `src/sessionStore.ts`, `src/queryCache.ts`, `src/tools.ts`, `scripts/generate-tools-manifest.mjs`):**
+  - Allows verified founder sessions (`piers.fawkes@psfk.com` by default, or explicit `FOUNDER_ADMIN_EMAILS` / `FOUNDER_ADMIN_CLERK_IDS` env vars, fail-closed) to mint 1-click context-seeded `https://app.fodda.ai/start/<token>` onboarding links directly from ChatGPT, Claude.ai, or `/mcp` via `POST /v1/onboarding/magic-link`.
+  - **Fail-closed security layers:** (1) `identityTrusted === true` required (header/query-asserted emails are rejected), (2) hidden from `tools/list` (`disable()`) and excluded from public `tools-manifest.json` for all non-founders, (3) HTTP transport-level `403` guard + handler-level `403` guard block direct calls with zero upstream API calls, (4) server-side `X-Internal-Key` + `FODDA_MCP_SECRET` HMAC signing in `foddaRequest()` (never cached, secret-redacted errors), and (5) `attribution.invited_by` forced server-side from verified caller email.
+  - **Verification:** `npm run build` exited 0 (`[Cost Silence Guard Passed]`); `npx tsx src/test_mint_onboarding_magic_link.ts --live` passed 32/32 assertions (non-founder 403 + zero API calls, spoofed header rejection, `/claude` scoped founder visibility, server-side `invited_by` overwrite, and live `201` mint against `api.fodda.ai`); `npx tsx src/test_security_bake_3.ts` passed 31/31 assertions.
+
 ## [1.46.169] - 2026-12-15
 
 ### Changed

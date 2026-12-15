@@ -112,13 +112,16 @@ export async function foddaRequest(
     client?: string
 ): Promise<any> {
     const isPublicSupplemental = path.startsWith('/v1/supplemental/') || path.startsWith('/api/supplemental/');
+    const isInternalOnboardingRoute = path.startsWith('/v1/onboarding/magic-link');
     const authScope = isPublicSupplemental
         ? 'public'
         : crypto.createHash('sha256').update(apiKey || userId || 'anon').digest('hex').substring(0, 16);
 
     // ── Cache check ──
-    const cached = cacheGet(method, path, body, authScope);
-    if (cached !== null) return cached;
+    if (!isInternalOnboardingRoute) {
+        const cached = cacheGet(method, path, body, authScope);
+        if (cached !== null) return cached;
+    }
 
     const timestamp = Date.now().toString();
     const headers: Record<string, string> = {
@@ -159,6 +162,16 @@ export async function foddaRequest(
     }
     if (client) headers['X-Fodda-Client'] = client;
 
+    // Internal server-to-server key for internal onboarding magic-link routes.
+    // Never accept internal keys from caller/tool input — read strictly from server env.
+    if (isInternalOnboardingRoute) {
+        const serverInternalKey = (process.env.FODDA_INTERNAL_API_KEY || process.env.FODDA_MCP_SECRET || '').trim();
+        if (!serverInternalKey) {
+            throw new Error('Server internal signing key is not configured');
+        }
+        headers['X-Internal-Key'] = serverInternalKey;
+    }
+
     // HMAC sign the request
     const secret = process.env.FODDA_MCP_SECRET;
     if (secret) {
@@ -188,7 +201,9 @@ export async function foddaRequest(
     console.error(`[foddaRequest] ${method} ${path} completed in ${latencyMs}ms`);
 
     // ── Cache store ──
-    cacheSet(method, path, body, response.data, authScope);
+    if (!isInternalOnboardingRoute) {
+        cacheSet(method, path, body, response.data, authScope);
+    }
 
     // ── Inject upstream usage warning headers into response data ──
     // The app returns X-Usage-Warning / X-Usage-Percent / X-Usage-Overage-Tokens

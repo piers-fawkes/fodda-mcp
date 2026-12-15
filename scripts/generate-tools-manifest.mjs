@@ -96,12 +96,17 @@ if (scopedToolsMatch) {
   }
 }
 
+const FOUNDER_ONLY_TOOLS = new Set([
+  'mint_onboarding_magic_link',
+]);
+
 const tools = [];
 for (const seg of src.split('server.tool(').slice(1)) {
   const found = seg.match(STR);
   if (!found || found.length < 2) continue;
   const name = unquote(found[0]);
   if (!/^[a-z0-9_]+$/.test(name)) continue;
+  if (FOUNDER_ONLY_TOOLS.has(name)) continue;
   const description = unquote(found[1]).replace(/\s+/g, ' ').trim();
 
   // Determine which profiles expose this tool: 'mcp' (all tools) + offering profiles

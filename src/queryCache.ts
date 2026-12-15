@@ -40,7 +40,8 @@ const UNCACHEABLE_PATTERNS: RegExp[] = [
     /\/register$/,          // OAuth
     /\/analysts\/consult/,  // identity-sensitive, never cache
     /\/v1\/experts\/search/,// never cache expert searches
-    /\/v1\/analysts\/search/// never cache analyst searches
+    /\/v1\/analysts\/search/,// never cache analyst searches
+    /\/v1\/onboarding\/magic-link/, // side-effectful token minting, never cache
 ];
 
 // ---------------------------------------------------------------------------
