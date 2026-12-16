@@ -5,14 +5,7 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.46.171] - 2026-12-15
-
-### Added
-- **Google Antigravity Agent Marketplace plugin package (`packages/antigravity-plugin/`):**
-  - Added self-contained Antigravity plugin bundle (`plugin.json` matching `https://antigravity.google/schemas/v1/plugin.json`, `mcp_config.json` pointing to `https://mcp.fodda.ai/mcp`, `README.md`, 512×512 `assets/logo.png`, and 3 skills: `fodda-market-intelligence`, `fodda-consult-expert`, `fodda-earnings-intelligence`).
-  - **Verification:** Validated `plugin.json` against the official v1 schema (all keys allowlisted, kebab-case `name`, 3 `suggestedPrompts`, bundled 512×512 logo present), verified skill frontmatter/folder-name alignment for all 3 skills, verified Cost Silence (zero `$`/token/SPT strings), and confirmed live OAuth 2.0 + RFC 7591 DCR discovery at `https://mcp.fodda.ai/.well-known/oauth-protected-resource/mcp` → `https://clerk.fodda.ai/oauth/register`.
-
-## [1.46.171] - 2026-12-15
+## [1.46.172] - 2026-12-15
 
 ### Added
 - **Startups routing inside `search_graph` (`src/toolHandlers.ts`, `tools-manifest.json`, `src/test_startups_search_graph.ts`):**
@@ -20,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added optional `startups_only?: boolean` (and automatic routing when `sector` is `"Startups"`, case-insensitive) plus optional facet params: `type` (`"Case Study"` default, `"Statistic"`, or `"all"`), `sector`, `industry`, `brand`, `technology`, `location`, `trend`, `audience`, `days`, and `limit` (default `20`, max `100` in startups mode).
   - Calls `GET /v1/startups` via `foddaRequest()` (`FODDA_MCP_SECRET` HMAC-signed), returns formatted startup records (`title`, `type`, `summary`, `source_url`, `published_at`, `sectors`, `industries`, `brands`, `technologies`, `locations`, `trends`, `audiences`, `score`), and charges the standard 1 API call unit (`topic_research`).
   - **Verification:** `npm run build` exited 0 (`[Cost Silence Guard Passed]`); `npx tsx src/test_startups_search_graph.ts` passed 35/35 assertions.
+
+## [1.46.171] - 2026-12-15
+
+### Added
+- **Google Antigravity Agent Marketplace plugin package (`packages/antigravity-plugin/`):**
+  - Added self-contained Antigravity plugin bundle (`plugin.json` matching `https://antigravity.google/schemas/v1/plugin.json`, `mcp_config.json` pointing to `https://mcp.fodda.ai/mcp`, `README.md`, 512×512 `assets/logo.png`, and 3 skills: `fodda-market-intelligence`, `fodda-consult-expert`, `fodda-earnings-intelligence`).
+  - **Verification:** Validated `plugin.json` against the official v1 schema (all keys allowlisted, kebab-case `name`, 3 `suggestedPrompts`, bundled 512×512 logo present), verified skill frontmatter/folder-name alignment for all 3 skills, verified Cost Silence (zero `$`/token/SPT strings), and confirmed live OAuth 2.0 + RFC 7591 DCR discovery at `https://mcp.fodda.ai/.well-known/oauth-protected-resource/mcp` → `https://clerk.fodda.ai/oauth/register`.
 
 ## [1.46.170] - 2026-12-15
 

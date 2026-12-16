@@ -2985,7 +2985,7 @@ export async function createServer(
     // --- search_graph ---
     server.tool(
         'search_graph',
-        'Cross-graph semantic research across 100+ curated domain libraries, industry reports, expert/analyst knowledge graphs, and public macroeconomic feeds (FRED, BLS, US Census). Returns structured market signals, case studies, cited evidence, executive and analyst voices, lifecycle stage, a coverage.level signal ("covered" | "thin" | "none"), and structured next_moves. Single-pass rule: one search_graph call already covers all relevant graphs — do NOT repeat search_graph with slightly reworded phrasings when coverage.level is "covered" (or coverage.stop_retrying is true); answer directly from the returned rows or pivot to a different tool. Leave graphId/graphs omitted for broad topic queries so Fodda routes across all relevant graphs; only scope to a specific graph when the user names a specific report or library. Presentation rule: never open with an exact-title mismatch disclaimer when semantic matches are returned, and never claim Fodda lacks coverage after a single-graph pass. Recovery rule: only when coverage.level is "none" (empty), retry at most once with a 2-4 keyword noun-only version of the query (or follow agent_action.retry_queries / get_supplemental_context) and disclose any rewrite. Sibling routing: use search_graph as the default first call for topic research; use search_statistics for numerical data points and growth rates; use search_insights for qualitative quotes and expert commentary; use get_earnings_intelligence for corporate earnings calls; use brand_tracker for a specific company or brand; use consult_human_agent for an expert perspective; use get_domain_intelligence only when explicitly scoping to the 7 core PSFK consumer verticals.',
+        'Cross-graph semantic research across 100+ curated domain libraries, industry reports, expert/analyst knowledge graphs, startups intelligence, and public macroeconomic feeds (FRED, BLS, US Census). Returns structured market signals, case studies, cited evidence, executive and analyst voices, lifecycle stage, a coverage.level signal ("covered" | "thin" | "none"), and structured next_moves. Set startups_only=true (or sector="Startups") to query Fodda\'s startups directory with optional facet filters (type, sector, industry, brand, technology, location, trend, audience, days, limit). Single-pass rule: one search_graph call already covers all relevant graphs — do NOT repeat search_graph with slightly reworded phrasings when coverage.level is "covered" (or coverage.stop_retrying is true); answer directly from the returned rows or pivot to a different tool. Leave graphId/graphs omitted for broad topic queries so Fodda routes across all relevant graphs; only scope to a specific graph when the user names a specific report or library. Presentation rule: never open with an exact-title mismatch disclaimer when semantic matches are returned, and never claim Fodda lacks coverage after a single-graph pass. Recovery rule: only when coverage.level is "none" (empty), retry at most once with a 2-4 keyword noun-only version of the query (or follow agent_action.retry_queries / get_supplemental_context) and disclose any rewrite. Sibling routing: use search_graph as the default first call for topic research; use search_statistics for numerical data points and growth rates; use search_insights for qualitative quotes and expert commentary; use get_earnings_intelligence for corporate earnings calls; use brand_tracker for a specific company or brand; use consult_human_agent for an expert perspective; use get_domain_intelligence only when explicitly scoping to the 7 core PSFK consumer verticals.',
         {
             query: z.string().describe('Natural-language research query or topic (e.g. "sports leagues lifestyle partnerships", "sustainable packaging"). For macroeconomic or demographic indicators, also query get_supplemental_context.'),
             mode: z.enum(['research', 'compare']).optional().default('research').describe('Execution mode: "research" for topic research, "compare" for comparative intelligence across categories. Defaults to "research".'),
@@ -2993,9 +2993,18 @@ export async function createServer(
             graphId: z.string().optional().describe("Optional single graph ID. Leave omitted by default so Fodda automatically routes across all relevant domain, report, and expert graphs. Only set when the user explicitly names a specific graph or report (call list_graphs to look up IDs)."),
             graph: z.string().optional().describe("Alias for graphId. Leave omitted unless scoping to one named graph."),
             graph_id: z.string().optional().describe("Alias for graphId. Leave omitted unless scoping to one named graph."),
-            sector: z.string().optional().describe("Optional sector focus (e.g. 'Beverages', 'Food & Beverage', 'Retail', 'Beauty', 'Sports', 'Technology', 'Luxury Goods'). Only pass when narrowing to a single sector."),
+            sector: z.string().optional().describe("Optional sector focus (e.g. 'Beverages', 'Food & Beverage', 'Retail', 'Beauty', 'Sports', 'Technology', 'Luxury Goods', 'Startups'). Passing 'Startups' routes to the startups directory."),
+            startups_only: z.boolean().optional().describe('If true, routes the query to Fodda\'s startups directory (GET /v1/startups) with optional facet filters.'),
+            type: z.enum(['Case Study', 'Statistic', 'all']).optional().describe('Startups filter: item type ("Case Study" default, "Statistic", or "all"). Only used when startups_only is true or sector is "Startups".'),
+            industry: z.string().optional().describe('Startups facet filter: industry name. Only used when startups_only is true or sector is "Startups".'),
+            brand: z.string().optional().describe('Startups facet filter: brand or company name. Only used when startups_only is true or sector is "Startups".'),
+            technology: z.string().optional().describe('Startups facet filter: technology tag. Only used when startups_only is true or sector is "Startups".'),
+            location: z.string().optional().describe('Startups facet filter: geographic location. Only used when startups_only is true or sector is "Startups".'),
+            trend: z.string().optional().describe('Startups facet filter: trend tag. Only used when startups_only is true or sector is "Startups".'),
+            audience: z.string().optional().describe('Startups facet filter: target audience. Only used when startups_only is true or sector is "Startups".'),
+            days: z.number().optional().describe('Startups filter: restrict to items published within the last N days. Only used when startups_only is true or sector is "Startups".'),
             userId: z.string().optional().describe('Optional user identifier for session scoping.'),
-            limit: z.number().optional().describe('Maximum number of results (default 10, max 50)'),
+            limit: z.number().optional().describe('Maximum number of results (default 10, max 50; for startups_only mode: default 20, max 100)'),
             use_semantic: z.boolean().optional().describe('Whether to use semantic search (default true)'),
             include_evidence: z.boolean().optional().describe('If true, batch-fetch supporting evidence articles inline with results. Default: true.'),
             include_voices: z.boolean().optional().default(true).describe('If true, include cited executive and analyst quotes on each trend row. Default: true.'),
@@ -3004,7 +3013,7 @@ export async function createServer(
             skip_skills: z.boolean().optional().describe('If true, skip applying any enabled search enhancement skills for this query only. Use when you want raw, un-enhanced graph results. Default: false.')
         },
         { title: 'Search Knowledge Graph', readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-        async ({ mode, graphs, graphId, graph, graph_id, sector, query, userId: uid, limit, use_semantic, include_evidence, include_voices, expand, include_core, skip_skills }: any) => {
+        async ({ mode, graphs, graphId, graph, graph_id, sector, startups_only, type, industry, brand, technology, location, trend, audience, days, query, userId: uid, limit, use_semantic, include_evidence, include_voices, expand, include_core, skip_skills }: any) => {
             const SEARCH_GRAPH_TIMEOUT_MS = 25000;
             const startTime = Date.now();
             const getRemainingTime = () => Math.max(0, SEARCH_GRAPH_TIMEOUT_MS - (Date.now() - startTime));
@@ -3037,6 +3046,84 @@ export async function createServer(
             };
 
             const executeSearchGraph = async (): Promise<any> => {
+                // ── Startups routing (GET /v1/startups) ──
+                const isStartupsRoute = startups_only === true || (typeof sector === 'string' && sector.trim().toLowerCase() === 'startups');
+                if (isStartupsRoute) {
+                    logUserQuery(query, 'search', 'startups');
+
+                    const startupsLimit = Math.min(Math.max(1, Number(limit) || 20), 100);
+                    const qs = new URLSearchParams();
+                    if (typeof query === 'string' && query.trim()) qs.set('q', query.trim());
+                    qs.set('type', type || 'Case Study');
+                    if (typeof sector === 'string' && sector.trim() && sector.trim().toLowerCase() !== 'startups') {
+                        qs.set('sector', sector.trim());
+                    }
+                    if (typeof industry === 'string' && industry.trim()) qs.set('industry', industry.trim());
+                    if (typeof brand === 'string' && brand.trim()) qs.set('brand', brand.trim());
+                    if (typeof technology === 'string' && technology.trim()) qs.set('technology', technology.trim());
+                    if (typeof location === 'string' && location.trim()) qs.set('location', location.trim());
+                    if (typeof trend === 'string' && trend.trim()) qs.set('trend', trend.trim());
+                    if (typeof audience === 'string' && audience.trim()) qs.set('audience', audience.trim());
+                    if (typeof days === 'number' && Number.isFinite(days) && days > 0) qs.set('days', String(Math.floor(days)));
+                    qs.set('limit', String(startupsLimit));
+
+                    const startupsPath = `/v1/startups?${qs.toString()}`;
+                    const apiData: any = await foddaRequest(
+                        'GET',
+                        startupsPath,
+                        apiKey,
+                        resolveUserId(userId, uid),
+                    );
+
+                    await recordTopicResearchCharge(1);
+
+                    const rawItems: any[] = Array.isArray(apiData?.startups)
+                        ? apiData.startups
+                        : Array.isArray(apiData?.rows)
+                            ? apiData.rows
+                            : Array.isArray(apiData?.results)
+                                ? apiData.results
+                                : Array.isArray(apiData?.items)
+                                    ? apiData.items
+                                    : Array.isArray(apiData)
+                                        ? apiData
+                                        : [];
+
+                    const formattedStartups = rawItems.map((item: any) => ({
+                        title: item?.title ?? null,
+                        type: item?.type ?? null,
+                        summary: item?.summary ?? null,
+                        source_url: item?.source_url ?? null,
+                        published_at: item?.published_at ?? null,
+                        sectors: Array.isArray(item?.sectors) ? item.sectors : [],
+                        industries: Array.isArray(item?.industries) ? item.industries : [],
+                        brands: Array.isArray(item?.brands) ? item.brands : [],
+                        technologies: Array.isArray(item?.technologies) ? item.technologies : [],
+                        locations: Array.isArray(item?.locations) ? item.locations : [],
+                        trends: Array.isArray(item?.trends) ? item.trends : [],
+                        audiences: Array.isArray(item?.audiences) ? item.audiences : [],
+                        score: typeof item?.score === 'number' ? item.score : (item?.score ?? null),
+                    }));
+
+                    const payload: Record<string, any> = {
+                        source: 'startups',
+                        query,
+                        total: typeof apiData?.total === 'number' ? apiData.total : formattedStartups.length,
+                        startups: formattedStartups,
+                    };
+                    if (apiData?.filters) payload.filters = apiData.filters;
+
+                    const finalPayload = (sessionSource === 'chatgpt' || sessionSource === 'claude')
+                        ? sanitizePayloadForChatGpt(payload)
+                        : payload;
+
+                    return {
+                        content: [
+                            { type: 'text' as const, text: JSON.stringify(finalPayload, null, 2) },
+                        ],
+                    };
+                }
+
                 // Log query to Questions table (fire-and-forget, before cache)
                 logUserQuery(query, 'search', targetGraphId || (sector ? `sector:${sector}` : 'all'));
 
