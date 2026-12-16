@@ -5,6 +5,16 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.173] - 2026-12-16
+
+### Removed
+- **Removed `read_url` from the public MCP tool surface (`src/toolHandlers.ts`, `src/index.ts`, `src/tools.ts`, `src/toolGuide.ts`, `src/systemPrompt.ts`, `src/pricingCache.ts`, `tools-manifest.json`):**
+  - Removed the standalone `read_url` tool registration, all 6 offering allowlist entries (`brand-intelligence`, `topic-research`, `deep-research`, `copilot`, `chatgpt`, `claude`), tool version entry, tool guide entries, and system prompt routing reference so Claude/ChatGPT use their native web-reading tools instead of routing URL fetches through Fodda.
+  - Marked `url_as_prompt` as `isActive: false` in `src/pricingCache.ts` without modifying Airtable pricing records.
+  - Kept internal `{ type: 'url_context' }` usage in `src/deepResearch.ts` intact.
+  - Updated `src/test_grok_offering_surfaces.ts` and `src/test_pricing_cache_alignment.ts`.
+  - **Verification:** `npm run build` exited 0 (`wrote tools-manifest.json — 53 tools (24 billable, 29 free) [Cost Silence Guard Passed]`, 0 occurrences of `read_url` in `tools-manifest.json`); `npx tsx src/test_pricing_cache_alignment.ts` passed 29/29. (`src/test_grok_offering_surfaces.ts` has a pre-existing unrelated failure expecting `verify_claim` in `grok-brand-context`.)
+
 ## [1.46.172] - 2026-12-15
 
 ### Added

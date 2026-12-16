@@ -67,7 +67,7 @@ async function run() {
     assert(brainstorm?.apiCalls === 4, `Brainstorm = 4 API calls (got: ${brainstorm?.apiCalls})`);
 
     const urlPrompt = costs.find(c => c.tool === 'read_url');
-    assert(urlPrompt?.apiCalls === 1, `URL as Prompt = 1 API call (got: ${urlPrompt?.apiCalls})`);
+    assert(urlPrompt === undefined, `read_url removed from active public MCP surface (got: ${urlPrompt?.apiCalls})`);
 
     const uploadCompare = costs.find(c => c.tool === 'search_graph' && c.mode === 'compare');
     assert(uploadCompare?.apiCalls === 4, `Upload & Compare = 4 API calls (got: ${uploadCompare?.apiCalls})`);

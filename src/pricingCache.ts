@@ -120,7 +120,7 @@ const DEFAULT_PRICING: QueryPricing[] = [
         overheadCalls: 0,
         mcpToolName: 'read_url',
         meterInteractionType: 'url_context',
-        isActive: true,
+        isActive: false,
         includesSupplementals: true,
         absorbsGeminiCost: true,
     },

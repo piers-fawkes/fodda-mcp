@@ -51,7 +51,6 @@ async function runGrokOfferingSurfacesTests() {
         'get_earnings_divergence',
         'get_my_account',
         'generate_visual',
-        'read_url',
     ];
 
     prohibitedTools.forEach(prohibited => {

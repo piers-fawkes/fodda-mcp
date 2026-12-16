@@ -93,7 +93,6 @@ export const TOOL_VERSIONS = {
     send_feedback: "1.0.0",
     get_my_account: "1.0.0",
     deep_research_topic: "1.0.0",
-    read_url: "1.0.0",
     list_analysts: "1.3.0",
     find_expert: "1.4.0",
     request_expert_intro: "1.1.0",

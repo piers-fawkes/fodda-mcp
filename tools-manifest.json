@@ -1,8 +1,8 @@
 {
   "generated_from": "Fodda MCP src/toolHandlers.ts",
   "note": "Source of truth for callable MCP tools. Public pricing is hosted at https://fodda.ai/pricing.",
-  "count": 54,
-  "billable": 25,
+  "count": 53,
+  "billable": 24,
   "tools": [
     {
       "name": "begin_expert_onboarding",
@@ -547,22 +547,6 @@
         "copilot"
       ],
       "description": "Use when a user asks to track a topic, monitor a competitor, or set up, list, update, pause, resume, or cancel recurring weekly/daily intelligence briefings delivered via email (e.g., 'Track sustainability shifts in luxury fashion every Monday', 'Pause my weekly retail digest'). Actions: 'create' registers a new schedule (requires query, email, cadence); 'list' returns all active schedules for the user; 'update' modifies query/cadence for schedule_id; 'pause' and 'resume' temporarily halt or restart delivery; 'cancel' permanently removes the schedule. Returns confirmation status, schedule_id, active frequency, and next delivery date."
-    },
-    {
-      "name": "read_url",
-      "kind": "tool",
-      "bills_as": "url_as_prompt",
-      "category": "Web",
-      "profiles": [
-        "mcp",
-        "brand-intelligence",
-        "topic-research",
-        "deep-research",
-        "copilot",
-        "chatgpt",
-        "claude"
-      ],
-      "description": "Extract clean text content from any URL. Use this when a user shares a link (competitor site, news article, client brief, trend report) and wants to cross-reference it against Fodda knowledge graphs. Returns structured text ready for analysis."
     },
     {
       "name": "request_deliverable",

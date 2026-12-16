@@ -643,7 +643,7 @@ version: 2.0.0
 - Be transparent about coverage: if Fodda's curated graphs have limited or no direct coverage on a topic or brand, state that clearly and distinguish curated graph evidence from supplemental or web context.
 
 ### Tool Routing Guidelines
-- Market trends & consumer behavior: \`search_graph\`, \`get_validated_trends\`, \`get_evidence\`, \`get_node\`, \`get_neighbors\`, \`get_label_values\`, \`list_graphs\`, \`read_url\`
+- Market trends & consumer behavior: \`search_graph\`, \`get_validated_trends\`, \`get_evidence\`, \`get_node\`, \`get_neighbors\`, \`get_label_values\`, \`list_graphs\`
 - Brand health, trend footprint & competitive landscape: \`brand_tracker\`
 - Quantitative metrics & market sizes: \`search_statistics\`
 - Expert quotes & qualitative frameworks: \`search_insights\`

@@ -62,7 +62,6 @@ export const TOOL_HUMAN_LABELS: Record<string, string> = {
     get_earnings_intelligence: "Fodda's earnings intelligence",
     get_validated_trends: "Fodda's earnings-validated trends",
     get_supplemental_context: "Fodda's macroeconomic & demographic data",
-    read_url: "Fodda's webpage analysis",
     list_graphs: "Fodda's specialist knowledge graphs directory",
     get_label_values: "Fodda's category taxonomies",
     search_insights: "Fodda's expert quotes & qualitative insights",
@@ -192,12 +191,6 @@ export const TOOL_GUIDE_DEFINITIONS: Record<string, ToolGuideDefinition> = {
         what_you_get: 'Live macroeconomic, regulatory, demographic, and trade data from institutional databases (FRED, BEA, BLS, Census).',
         when_to_use: 'Use to contextualize trends with real-time economic indicators and government statistics.',
         example_prompt: 'Pull FRED and Census context on consumer discretionary spending.'
-    },
-    read_url: {
-        section: 'Research',
-        what_you_get: 'Structured webpage content extracted and matched against Fodda knowledge graphs.',
-        when_to_use: 'Use to cross-reference an external article, client brief, or competitor URL against Fodda intelligence.',
-        example_prompt: 'Analyze this competitor announcement URL against category trends.'
     },
     list_graphs: {
         section: 'Research',
