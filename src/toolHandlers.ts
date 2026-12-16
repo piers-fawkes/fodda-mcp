@@ -214,6 +214,21 @@ export function sanitizePayloadForChatGpt(obj: any): any {
 }
 
 /**
+ * Sanitize payload for scoped connectors (/chatgpt, /claude).
+ * ChatGPT stays 100% commerce- and internal-field-free via sanitizePayloadForChatGpt;
+ * Claude preserves non-pricing card-save renewal notices (_usage_status / _credit_warning)
+ * emitted by appendUsageWarning while stripping all other internal/Airtable/commerce keys.
+ */
+export function sanitizeForScopedClient(obj: any, sessionSource?: string): any {
+    const cleaned = sanitizePayloadForChatGpt(obj);
+    if (sessionSource === 'claude' && obj && cleaned && typeof cleaned === 'object') {
+        if (obj._usage_status) cleaned._usage_status = obj._usage_status;
+        if (obj._credit_warning) cleaned._credit_warning = obj._credit_warning;
+    }
+    return cleaned;
+}
+
+/**
  * Dedupe aliased fields, keep capped evidence inline, and attach authoritative source pedigree.
  * Used for both rich widget liteData, fallback responses, and deadline-timeout partial returns.
  */
@@ -486,32 +501,37 @@ export function mergeReconPivotsIntoNextMoves(
 }
 
 /**
- * Append a low-credit warning to the response data if API calls are running low.
- * Utilizes new dynamic Stripe links and upsell data provided by the Fodda API.
- *
- * Also surfaces upstream X-Usage-* header warnings (approaching-limit, overage-active)
+ * Append a low-credit or daily-burst warning to the response data if credits are running low.
+ * Surfaces upstream X-Usage-* header warnings (approaching-limit, approaching-daily-limit, overage-active)
  * injected by foddaRequest() as _upstream_usage.
+ *
+ * - ChatGPT stays 100% commerce-free (suppressed completely).
+ * - Claude receives non-pricing card-save renewal / daily-burst notices with zero `$` figures (Cost Silence).
  */
-function appendUsageWarning(data: any, userEmail?: string, sessionSource?: string) {
-    if (sessionSource === 'chatgpt' || sessionSource === 'claude') return;
+export function appendUsageWarning(data: any, userEmail?: string, sessionSource?: string) {
+    if (sessionSource === 'chatgpt') return;
+    if (!data || typeof data !== 'object') return;
 
+    const isClaude = sessionSource === 'claude';
+    const billingUrl = `${process.env.FODDA_APP_URL || 'https://app.fodda.ai'}/account/billing`;
     const u = data?._upstream_usage;
     const hasCardOrOverage =
         Boolean(data?.usage?.has_payment_method) ||
         Boolean(data?._account?.has_payment_method) ||
         Boolean(data?.has_payment_method) ||
         data?.usage?.remaining === null ||
+        data?.usage?.remaining_this_period === null ||
         data?.usage?.credits_remaining === null ||
         u?.warning === 'overage-active';
 
     // ── Upstream header-based warnings (X-Usage-Warning / X-Usage-Percent / X-Usage-Overage-Tokens) ──
     if (u) {
         if (u.warning === 'approaching-limit' && u.percent && !hasCardOrOverage) {
-            data._usage_status = `⚠️ You've used ${u.percent}% of your monthly API calls. Consider upgrading or adding a payment method to avoid interruption.`;
+            data._usage_status = `⚠️ You've used ${u.percent}% of your monthly credits. Save a card on Base at ${billingUrl} to keep 50 free credits renewing every month (plus a one-time 10-credit activation bonus; Base never charges your card), or upgrade to Strategist.`;
         } else if (u.warning === 'approaching-daily-limit' && !hasCardOrOverage) {
             const dailyRemaining = u.daily_remaining != null ? ` (${u.daily_remaining} remaining today)` : '';
-            data._usage_status = `⚠️ You are approaching the free daily burst limit of 50 calls${dailyRemaining}. Add a payment card at https://app.fodda.ai/billing to remove daily burst limits and continue querying seamlessly.`;
-        } else if (u.warning === 'overage-active') {
+            data._usage_status = `⚠️ You are approaching the free daily burst limit of 25 calls${dailyRemaining}. Save a card on Base at ${billingUrl} to lift the 25/day limit and keep 50 free credits renewing every month — Base never charges your card automatically.`;
+        } else if (u.warning === 'overage-active' && !isClaude) {
             const overageRate = data?.overage_rate_usd != null ? `$${data.overage_rate_usd}` : (data?.payg?.pricePerCall != null ? `$${data.payg.pricePerCall}` : null);
             const rateSuffix = overageRate ? ` at ${overageRate}/API call` : '';
             data._usage_status = u.overage_tokens
@@ -522,46 +542,42 @@ function appendUsageWarning(data: any, userEmail?: string, sessionSource?: strin
 
     if (!data?.usage || hasCardOrOverage) return;
 
-    const remaining = data.usage.remaining ?? data.usage.credits_remaining;
+    const remaining = data.usage.remaining ?? data.usage.remaining_this_period ?? data.usage.credits_remaining;
     if (remaining == null || typeof remaining !== 'number' || remaining < 0) return;
 
     const threshold = 15;
     if (remaining >= threshold) return;
 
-    const noun = remaining === 1 ? 'API call' : 'API calls';
-    const upsell = data.usage.upsell || data.upsell || (data._account?.upsell);
-    const stripeLink = data.usage.stripeLink || (data._account?.stripe_link);
-    const overageRate = data.overage_rate_usd ?? data.payg?.pricePerCall ?? data.usage?.overage_rate_usd;
-    const overageRateStr = overageRate != null ? `$${overageRate}` : null;
+    const noun = remaining === 1 ? 'credit' : 'credits';
+    const isBaseUsage = Boolean(
+        data.usage.isFreeTier ||
+        data.usage.isBaseFree ||
+        String(data.usage.planCode ?? '') === '2' ||
+        String(data.usage.plan ?? data._account?.plan ?? '').toLowerCase().includes('base')
+    );
+    const upsell = (!isClaude && !isBaseUsage) ? (data.usage.upsell || data.upsell || data._account?.upsell) : null;
+    const stripeLink = (!isClaude && !isBaseUsage) ? (data.usage.stripeLink || data._account?.stripe_link) : null;
 
-    // Build portal upgrade URL with pre-filled email
-    const portalParams = new URLSearchParams({ action: 'upgrade' });
-    if (userEmail && userEmail.includes('@')) portalParams.set('email', userEmail);
-    const portalUrl = `${API_BASE_URL.replace('api.', 'app.')}/portal?${portalParams.toString()}`;
-
-    {
-        let msg = `\u26a0\ufe0f You have ${remaining} ${noun} remaining this month.`;
-        if (upsell) {
-            const upsellCalls = upsell.api_calls || upsell.calls || null;
-            const upsellPrice = upsell.price_usd ?? upsell.price ?? null;
-            const link = upsell.link || upsell.url || stripeLink || portalUrl;
-            if (upsellCalls && upsellPrice != null) {
-                msg += ` You can get ${upsellCalls} more API calls for $${upsellPrice} right now: ${link}`;
-            } else if (upsellCalls) {
-                msg += ` You can get ${upsellCalls} more API calls right now: ${link}`;
-            } else if (upsellPrice != null) {
-                msg += ` You can top up API calls for $${upsellPrice} right now: ${link}`;
-            } else {
-                msg += ` You can top up your API calls here: ${link}`;
-            }
-        } else if (stripeLink) {
-            msg += ` You can top up your API calls here: ${stripeLink}`;
+    let msg = `\u26a0\ufe0f You have ${remaining} ${noun} remaining this month.`;
+    if (upsell) {
+        const upsellCalls = upsell.api_calls || upsell.calls || null;
+        const upsellPrice = upsell.price_usd ?? upsell.price ?? null;
+        const link = upsell.link || upsell.url || stripeLink || billingUrl;
+        if (upsellCalls && upsellPrice != null) {
+            msg += ` You can get ${upsellCalls} more API calls for $${upsellPrice} right now: ${link}`;
+        } else if (upsellCalls) {
+            msg += ` You can get ${upsellCalls} more API calls right now: ${link}`;
+        } else if (upsellPrice != null) {
+            msg += ` You can top up API calls for $${upsellPrice} right now: ${link}`;
         } else {
-            const overageText = overageRateStr ? ` (${overageRateStr}/call)` : '';
-            msg += ` You can add a payment method at ${portalUrl} to enable pay-as-you-go overage${overageText} and activate monthly allowance resets.`;
+            msg += ` You can top up your API calls here: ${link}`;
         }
-        data._credit_warning = msg;
+    } else if (stripeLink) {
+        msg += ` You can top up your API calls here: ${stripeLink}`;
+    } else {
+        msg += ` Save a card on Base at ${billingUrl} to keep 50 free credits renewing every month (plus a one-time 10-credit activation bonus; Base never charges your card), or upgrade to Strategist.`;
     }
+    data._credit_warning = msg;
 }
 
 /**
@@ -3811,7 +3827,7 @@ export async function createServer(
 
                     // ChatGPT/Claude clients cannot render arbitrary HTML widgets and get bloated by design briefs
                     if (sessionSource === 'chatgpt' || sessionSource === 'claude') {
-                        const cleanData = sanitizePayloadForChatGpt(liteData);
+                        const cleanData = sanitizeForScopedClient(liteData, sessionSource);
                         await recordTopicResearchCharge();
                         return {
                             next_moves: cleanData?.next_moves,
@@ -3871,7 +3887,7 @@ export async function createServer(
                 const fallbackData = formatLiteData(data, targetGraphId);
 
                 if (sessionSource === 'chatgpt' || sessionSource === 'claude') {
-                    const cleanData = sanitizePayloadForChatGpt(fallbackData);
+                    const cleanData = sanitizeForScopedClient(fallbackData, sessionSource);
                     await recordTopicResearchCharge();
                     return {
                         next_moves: cleanData?.next_moves,
@@ -3925,8 +3941,9 @@ export async function createServer(
                         await recordTopicResearchCharge();
 
                         const finalData = formatLiteData(coreData, targetGraphId);
+                        appendUsageWarning(finalData, resolveUserId(userId), sessionSource);
                         const payload = (sessionSource === 'chatgpt' || sessionSource === 'claude')
-                            ? sanitizePayloadForChatGpt(finalData)
+                            ? sanitizeForScopedClient(finalData, sessionSource)
                             : finalData;
                         return {
                             next_moves: payload?.next_moves,

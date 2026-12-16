@@ -77,6 +77,70 @@ export async function fetchSetupUrl(emailOrAccountId: string): Promise<string | 
 // Error classification
 // ---------------------------------------------------------------------------
 
+function extractErrorCodeAndMessage(err: any): {
+    code: string;
+    msg: string;
+    data: any;
+    errorData: Record<string, any>;
+} {
+    const data = err?.response?.data || {};
+    const errorData = (data.error && typeof data.error === 'object') ? data.error : {};
+    const rawErrorStr = typeof data.error === 'string' ? data.error.trim() : '';
+    // Prefer structured error codes (error.code, data.code) over prose error strings
+    // (e.g. app proxy returns { error: "Daily burst limit...", code: "DAILY_LIMIT_EXCEEDED" }).
+    const structuredCode =
+        errorData.code ||
+        data.code ||
+        (rawErrorStr && !rawErrorStr.includes(' ') ? rawErrorStr : '') ||
+        errorData.error_code ||
+        data.error_code ||
+        rawErrorStr;
+    const code = (structuredCode || '').toString().toUpperCase();
+    const msg = (
+        data.message ||
+        errorData.message ||
+        rawErrorStr ||
+        err?.message ||
+        ''
+    ).toString().toLowerCase();
+    return { code, msg, data, errorData };
+}
+
+function isBaseAccountError(err: any): boolean {
+    if (isIndividualTrial(err)) return false;
+    const { msg, data, errorData } = extractErrorCodeAndMessage(err);
+    if (
+        data.isBaseFree === true ||
+        data.is_base_free === true ||
+        errorData.isBaseFree === true ||
+        data.isFreeTier === true ||
+        data.usage?.isFreeTier === true
+    ) {
+        return true;
+    }
+    const planCode = String(
+        data.planCode ?? data.plan_code ?? errorData.planCode ?? errorData.plan_code ?? data.usage?.planCode ?? data.usage?.plan_code ?? ''
+    ).trim().toLowerCase();
+    if (planCode === '2' || planCode === 'base' || planCode === 'free') return true;
+
+    const planName = String(
+        data.plan ?? data.planName ?? data.plan_name ?? errorData.plan ?? data.usage?.plan ?? data.usage?.planName ?? ''
+    ).trim().toLowerCase();
+    if (planName.includes('base') || planName === 'free') return true;
+
+    if (
+        msg.includes('on base') ||
+        msg.includes('base tier') ||
+        msg.includes('base account') ||
+        msg.includes('base api calls') ||
+        msg.includes('50 starter credits') ||
+        msg.includes('50 monthly credits')
+    ) {
+        return true;
+    }
+    return false;
+}
+
 /**
  * Classify API errors for access gating.
  * Now handles both 403 Forbidden (existing) and 402 Payment Required
@@ -86,11 +150,7 @@ export function classifyAccessError(err: any): 'forbidden' | 'disabled' | 'credi
     const status = err.response?.status;
     if (status !== 403 && status !== 402) return null;
 
-    const rawCode = typeof err.response?.data?.error === 'string'
-        ? err.response.data.error
-        : (err.response?.data?.error?.code || err.response?.data?.code || '');
-    const code = rawCode.toString().toUpperCase();
-    const msg = (err.response?.data?.message || err.response?.data?.error?.message || (typeof err.response?.data?.error === 'string' ? err.response.data.error : '') || err.message || '').toString().toLowerCase();
+    const { code, msg } = extractErrorCodeAndMessage(err);
 
     // 402 Payment Required is always a credits/limit issue
     if (status === 402) return 'credits';
@@ -99,6 +159,7 @@ export function classifyAccessError(err: any): 'forbidden' | 'disabled' | 'credi
     if (code === 'LEGACY_TRIAL_RETIRED') return 'legacy_retired';
     if (code === 'GRAPH_DISABLED' || msg.includes('disabled')) return 'disabled';
     if (
+        code === 'BASE_LIMIT_REACHED' ||
         code === 'PLAN_REQUIRED_FOR_DELIVERABLE' ||
         code === 'MAX_SPEND_REACHED' ||
         code === 'CARD_REQUIRED_FOR_DELIVERABLE' ||
@@ -108,6 +169,8 @@ export function classifyAccessError(err: any): 'forbidden' | 'disabled' | 'credi
         code === 'DAILY_LIMIT_EXCEEDED' ||
         code === 'PLAN_LIMIT_EXCEEDED' ||
         code === 'TRIAL_EXHAUSTED' ||
+        msg.includes('base_limit_reached') ||
+        msg.includes('all 50 monthly credits on base') ||
         msg.includes('plan_required_for_deliverable') ||
         msg.includes('strategist plan') ||
         msg.includes('monthly overage spend cap') ||
@@ -119,7 +182,11 @@ export function classifyAccessError(err: any): 'forbidden' | 'disabled' | 'credi
         msg.includes('limit exceeded') ||
         msg.includes('limit_exceeded') ||
         msg.includes('daily limit') ||
+        msg.includes('daily burst limit') ||
+        msg.includes('25-call') ||
+        msg.includes('25/day') ||
         msg.includes('50-call') ||
+        msg.includes('50 starter credits') ||
         msg.includes('trial limit')
     ) return 'credits';
     return 'forbidden'; // FORBIDDEN — plan doesn't cover this source
@@ -130,7 +197,7 @@ export function classifyAccessError(err: any): 'forbidden' | 'disabled' | 'credi
 // ---------------------------------------------------------------------------
 
 export interface UnifiedLimitErrorOptions {
-    code: 'DAILY_LIMIT_EXCEEDED' | 'PLAN_LIMIT_EXCEEDED' | 'CREDITS_EXHAUSTED' | 'TRIAL_EXHAUSTED' | 'CARD_REQUIRED_FOR_DELIVERABLE' | 'PLAN_REQUIRED_FOR_DELIVERABLE' | 'MAX_SPEND_REACHED';
+    code: 'DAILY_LIMIT_EXCEEDED' | 'PLAN_LIMIT_EXCEEDED' | 'BASE_LIMIT_REACHED' | 'CREDITS_EXHAUSTED' | 'TRIAL_EXHAUSTED' | 'CARD_REQUIRED_FOR_DELIVERABLE' | 'PLAN_REQUIRED_FOR_DELIVERABLE' | 'MAX_SPEND_REACHED';
     setupUrl?: string | null;
     topUpUrl?: string | null;
     overageRateUsd?: number | null;
@@ -139,6 +206,7 @@ export interface UnifiedLimitErrorOptions {
     usage?: any;
     payg?: any;
     agentCheckout?: { url?: string; checkout_url?: string; checkoutUrl?: string; api_calls?: number; price_usd?: number; price?: number } | null;
+    isBase?: boolean;
 }
 
 export function buildChatGptQuotaExhausted(): { isError: boolean; content: { type: 'text'; text: string }[] } {
@@ -156,11 +224,7 @@ export function buildChatGptQuotaExhausted(): { isError: boolean; content: { typ
 }
 
 function buildChatGptLimitResponse(err: any): { isError: boolean; content: { type: 'text'; text: string }[] } {
-    const rawCode = typeof err.response?.data?.error === 'string'
-        ? err.response.data.error
-        : (err.response?.data?.error?.code || err.response?.data?.code || err.response?.data?.error_code || '');
-    const code = rawCode.toString().toUpperCase();
-    const msg = (err.response?.data?.message || err.response?.data?.error?.message || (typeof err.response?.data?.error === 'string' ? err.response.data.error : '') || err.message || '').toString().toLowerCase();
+    const { code, msg } = extractErrorCodeAndMessage(err);
 
     if (code === 'PLAN_REQUIRED_FOR_DELIVERABLE' || msg.includes('plan_required_for_deliverable') || msg.includes('strategist plan')) {
         return {
@@ -224,8 +288,12 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
     let next_action = '';
     let action = '';
 
-    const overageRateStr = options.overageRateUsd != null ? `$${options.overageRateUsd}` : null;
-    const rateSuffix = overageRateStr ? ` at ${overageRateStr} per call` : '';
+    const suppressBaseOverageFields = Boolean(
+        options.isBase ||
+        options.code === 'BASE_LIMIT_REACHED' ||
+        options.code === 'DAILY_LIMIT_EXCEEDED' ||
+        options.code === 'PLAN_LIMIT_EXCEEDED'
+    );
 
     if (options.code === 'PLAN_REQUIRED_FOR_DELIVERABLE') {
         cause = 'Packaged deliverables and scheduled trackers require the Strategist plan or higher.';
@@ -237,14 +305,18 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
         action = 'MANAGE_SPEND_CAP';
         const upUrl = options.upgradeUrl || `${APP_BASE_URL}/?plan=3`;
         next_action = `You have reached your configured monthly overage spend cap. Raise or remove your monthly spend cap at ${APP_BASE_URL}/account/billing or upgrade to Strategist at ${upUrl}.`;
+    } else if (options.code === 'BASE_LIMIT_REACHED') {
+        cause = 'Monthly 50-credit limit reached on Base.';
+        action = 'UPGRADE_TO_STRATEGIST';
+        next_action = `You've used all 50 monthly credits on Base. Upgrade to Strategist at ${APP_BASE_URL}/?view=billing to continue now, or wait for your next monthly renewal.`;
     } else if (options.code === 'DAILY_LIMIT_EXCEEDED') {
-        cause = 'Daily call limit reached on free Base tier.';
+        cause = 'Daily 25-call limit reached on free Base tier.';
         action = options.setupUrl ? 'SETUP_CARD' : 'UPGRADE_REQUIRED';
         if (options.setupUrl) {
-            next_action = `Daily 25-call limit reached on free Base tier. Add a card to lift daily limits, renew your 50 free calls monthly, and enable Base overage${rateSuffix}: ${options.setupUrl}`;
+            next_action = `Save a card on Base to lift the 25/day limit and keep 50 free credits renewing every month — Base never charges your card automatically. ${options.setupUrl}`;
         } else {
             const upUrl = options.upgradeUrl || `${APP_BASE_URL}/account/billing`;
-            next_action = `Daily 25-call limit reached on free Base tier. Manage your billing at ${upUrl} to lift daily limits, renew your 50 free calls monthly, and enable Base overage${rateSuffix}.`;
+            next_action = `Save a card on Base to lift the 25/day limit and keep 50 free credits renewing every month — Base never charges your card automatically. ${upUrl}`;
         }
     } else if (options.code === 'CARD_REQUIRED_FOR_DELIVERABLE') {
         cause = 'A saved payment method or paid plan is required to generate this deliverable.';
@@ -256,13 +328,13 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
             next_action = `A card on file or paid plan is required for this deliverable. Add a card or view plans at ${pricingUrl}`;
         }
     } else if (options.code === 'PLAN_LIMIT_EXCEEDED') {
-        cause = 'Monthly plan API call limit exceeded.';
+        cause = 'Monthly plan limit reached.';
         action = options.setupUrl ? 'ADD_PAYMENT_METHOD' : 'VISIT_BILLING';
         if (options.setupUrl) {
-            next_action = `You've used your free Base API calls. Add a card to unlock monthly 50-call renewals and continue with Base overage${rateSuffix}: ${options.setupUrl} — or upgrade to Strategist at ${APP_BASE_URL}/?plan=3`;
+            next_action = `Save a card on Base to keep 50 free credits renewing every month (plus a one-time 10-credit activation bonus; Base never charges your card), or upgrade to Strategist to continue right now. ${options.setupUrl}`;
         } else {
             const upUrl = options.upgradeUrl || `${APP_BASE_URL}/account/billing`;
-            next_action = `You've used your free Base API calls. Manage your billing at ${upUrl} to continue — or upgrade to Strategist at ${APP_BASE_URL}/?plan=3.`;
+            next_action = `Save a card on Base to keep 50 free credits renewing every month (plus a one-time 10-credit activation bonus; Base never charges your card), or upgrade to Strategist to continue right now. ${upUrl}`;
         }
     } else if (options.code === 'TRIAL_EXHAUSTED') {
         cause = 'Trial query allowance exhausted.';
@@ -272,7 +344,9 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
     } else {
         // CREDITS_EXHAUSTED
         cause = 'Monthly credit limit exhausted.';
-        const rawCheckoutUrl = options.topUpUrl || options.agentCheckout?.checkout_url || options.agentCheckout?.checkoutUrl || options.agentCheckout?.url || null;
+        const rawCheckoutUrl = options.isBase
+            ? null
+            : (options.topUpUrl || options.agentCheckout?.checkout_url || options.agentCheckout?.checkoutUrl || options.agentCheckout?.url || null);
         const checkoutUrl = isPostOnlyFactoryUrl(rawCheckoutUrl) ? null : rawCheckoutUrl;
         const calls = options.agentCheckout?.api_calls || options.usage?.top_up_calls || null;
         const price = options.agentCheckout?.price_usd ?? options.agentCheckout?.price ?? options.usage?.top_up_price_usd ?? null;
@@ -290,7 +364,11 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
             }
         } else if (options.setupUrl) {
             action = 'ADD_PAYMENT_METHOD';
-            next_action = `You're out of credits this cycle. Add a card to keep going${rateSuffix}: ${options.setupUrl}`;
+            next_action = `Save a card on Base to keep 50 free credits renewing every month (plus a one-time 10-credit activation bonus; Base never charges your card), or upgrade to Strategist to continue right now. ${options.setupUrl}`;
+        } else if (options.isBase) {
+            action = 'UPGRADE_REQUIRED';
+            const upUrl = options.upgradeUrl || `${APP_BASE_URL}/account/billing`;
+            next_action = `Save a card on Base to keep 50 free credits renewing every month (plus a one-time 10-credit activation bonus; Base never charges your card), or upgrade to Strategist to continue right now. ${upUrl}`;
         } else {
             action = 'UPGRADE_REQUIRED';
             const upUrl = options.upgradeUrl || `${APP_BASE_URL}/account/billing`;
@@ -306,18 +384,20 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
         action,
         message: next_action,
     };
-    if (options.setupUrl) {
+    if (options.setupUrl && options.code !== 'BASE_LIMIT_REACHED') {
         payload.setup_url = options.setupUrl;
         payload.setupUrl = options.setupUrl;
     }
-    if (options.topUpUrl && !isPostOnlyFactoryUrl(options.topUpUrl)) {
+    if (options.topUpUrl && !isPostOnlyFactoryUrl(options.topUpUrl) && !suppressBaseOverageFields) {
         payload.top_up_url = options.topUpUrl;
     }
-    if (options.overageRateUsd != null) {
+    if (options.overageRateUsd != null && !suppressBaseOverageFields) {
         payload.overage_rate_usd = options.overageRateUsd;
     }
     const resolvedUpgradeUrl = options.code === 'PLAN_REQUIRED_FOR_DELIVERABLE'
         ? (options.upgradeUrl || `${APP_BASE_URL}/?plan=3`)
+        : options.code === 'BASE_LIMIT_REACHED'
+        ? (options.upgradeUrl || `${APP_BASE_URL}/?view=billing`)
         : options.upgradeUrl;
     if (resolvedUpgradeUrl) {
         payload.upgrade_url = resolvedUpgradeUrl;
@@ -337,10 +417,10 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
     if (options.usage) {
         payload.usage = options.usage;
     }
-    if (options.payg) {
+    if (options.payg && !suppressBaseOverageFields) {
         payload.payg = options.payg;
     }
-    if (options.agentCheckout) {
+    if (options.agentCheckout && !suppressBaseOverageFields) {
         payload.agent_checkout = options.agentCheckout;
     }
 
@@ -354,26 +434,36 @@ export function buildUnifiedLimitError(options: UnifiedLimitErrorOptions): {
 }
 
 function extractLimitDetails(err: any, sessionUserId?: string) {
-    const data = err.response?.data || {};
-    const errorData = (data.error && typeof data.error === 'object') ? data.error : {};
-    const rawCode = typeof data.error === 'string'
-        ? data.error
-        : (errorData.code || data.code || data.error_code || '');
-    const code = rawCode.toString().toUpperCase();
-    const msg = (data.message || errorData.message || (typeof data.error === 'string' ? data.error : '') || err.message || '').toString().toLowerCase();
+    const { code, msg, data, errorData } = extractErrorCodeAndMessage(err);
+    const isBase = isBaseAccountError(err);
+    const hasCard = Boolean(
+        data.hasPaymentMethod ||
+        data.has_payment_method ||
+        errorData.hasPaymentMethod ||
+        errorData.has_payment_method ||
+        data.usage?.hasPaymentMethod ||
+        data.usage?.has_payment_method
+    );
 
     const isPlanRequired = code === 'PLAN_REQUIRED_FOR_DELIVERABLE' || msg.includes('plan_required_for_deliverable') || msg.includes('strategist plan');
     const isMaxSpend = !isPlanRequired && (code === 'MAX_SPEND_REACHED' || msg.includes('monthly overage spend cap'));
     const isCardRequired = !isPlanRequired && !isMaxSpend && (code === 'CARD_REQUIRED_FOR_DELIVERABLE' || msg.includes('card_required_for_deliverable') || msg.includes('card required for deliverable') || msg.includes('card required'));
-    const isDaily = !isPlanRequired && !isMaxSpend && !isCardRequired && (code === 'DAILY_LIMIT_EXCEEDED' || msg.includes('daily limit') || msg.includes('50-call'));
-    const isTrial = !isPlanRequired && !isMaxSpend && !isCardRequired && isIndividualTrial(err);
-    const isPlan = !isPlanRequired && !isMaxSpend && !isCardRequired && (code === 'PLAN_LIMIT_EXCEEDED' || code === 'LIMIT_EXCEEDED' || msg.includes('monthly api call limit') || msg.includes('monthly credit limit reached') || msg.includes('plan limit'));
+    const isDaily = !isPlanRequired && !isMaxSpend && !isCardRequired && (code === 'DAILY_LIMIT_EXCEEDED' || msg.includes('daily limit') || msg.includes('daily burst limit') || msg.includes('25-call') || msg.includes('50-call'));
+    const isBaseLimit = !isPlanRequired && !isMaxSpend && !isCardRequired && !isDaily && (
+        code === 'BASE_LIMIT_REACHED' ||
+        msg.includes('base_limit_reached') ||
+        msg.includes('all 50 monthly credits on base') ||
+        (isBase && hasCard && (code === 'PLAN_LIMIT_EXCEEDED' || code === 'CREDITS_EXHAUSTED' || code === 'LIMIT_EXCEEDED'))
+    );
+    const isTrial = !isPlanRequired && !isMaxSpend && !isCardRequired && !isDaily && !isBaseLimit && isIndividualTrial(err);
+    const isPlan = !isPlanRequired && !isMaxSpend && !isCardRequired && !isDaily && !isBaseLimit && (code === 'PLAN_LIMIT_EXCEEDED' || code === 'LIMIT_EXCEEDED' || msg.includes('monthly api call limit') || msg.includes('monthly credit limit reached') || msg.includes('plan limit') || msg.includes('50 starter credits'));
 
     let limitCode: UnifiedLimitErrorOptions['code'];
     if (isPlanRequired) limitCode = 'PLAN_REQUIRED_FOR_DELIVERABLE';
     else if (isMaxSpend) limitCode = 'MAX_SPEND_REACHED';
     else if (isCardRequired) limitCode = 'CARD_REQUIRED_FOR_DELIVERABLE';
     else if (isDaily) limitCode = 'DAILY_LIMIT_EXCEEDED';
+    else if (isBaseLimit) limitCode = 'BASE_LIMIT_REACHED';
     else if (isTrial) limitCode = 'TRIAL_EXHAUSTED';
     else if (isPlan) limitCode = 'PLAN_LIMIT_EXCEEDED';
     else limitCode = 'CREDITS_EXHAUSTED';
@@ -389,6 +479,7 @@ function extractLimitDetails(err: any, sessionUserId?: string) {
     const upgradeUrl = data.upgradeUrl || data.upgrade_url || errorData.upgradeUrl || errorData.upgrade_url || (
         isPlanRequired ? `${APP_BASE_URL}/?plan=3`
         : isMaxSpend ? `${APP_BASE_URL}/?plan=3`
+        : isBaseLimit ? `${APP_BASE_URL}/?view=billing`
         : isCardRequired ? 'https://www.fodda.ai/pricing'
         : isTrial ? buildPortalUpgradeUrl(email)
         : `${APP_BASE_URL}/account/billing`
@@ -406,7 +497,45 @@ function extractLimitDetails(err: any, sessionUserId?: string) {
         upgradeUrl,
         usage: data.usage || null,
         isTrial,
+        isBase,
     };
+}
+
+async function buildNonChatGptCreditLimitResponse(
+    err: any,
+    sessionUserId?: string
+): Promise<{ isError: boolean; content: { type: 'text'; text: string }[] }> {
+    const details = extractLimitDetails(err, sessionUserId);
+    let setupUrl = details.setupUrl;
+    const targetUser = details.email || sessionUserId;
+    if (
+        !setupUrl &&
+        details.limitCode !== 'TRIAL_EXHAUSTED' &&
+        details.limitCode !== 'PLAN_REQUIRED_FOR_DELIVERABLE' &&
+        details.limitCode !== 'MAX_SPEND_REACHED' &&
+        details.limitCode !== 'BASE_LIMIT_REACHED' &&
+        targetUser
+    ) {
+        setupUrl = await fetchSetupUrl(targetUser);
+    }
+
+    let topUpUrl = details.isBase ? null : details.topUpUrl;
+    if (!topUpUrl && !details.isBase && details.limitCode === 'CREDITS_EXHAUSTED') {
+        topUpUrl = await fetchAgentCheckoutLink(details.email, 'mcp');
+    }
+
+    return buildUnifiedLimitError({
+        code: details.limitCode,
+        setupUrl,
+        topUpUrl,
+        overageRateUsd: details.overageRateUsd,
+        upgradeUrl: details.upgradeUrl,
+        renewsAt: details.renewsAt,
+        usage: details.usage,
+        payg: details.payg,
+        agentCheckout: details.agentCheckout,
+        isBase: details.isBase,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -459,35 +588,7 @@ export async function handleAccessError(err: any, toolName: string, userId?: str
             };
         }
 
-        const details = extractLimitDetails(err, userId);
-        let setupUrl = details.setupUrl;
-        const targetUser = details.email || userId;
-        if (
-            !setupUrl &&
-            details.limitCode !== 'TRIAL_EXHAUSTED' &&
-            details.limitCode !== 'PLAN_REQUIRED_FOR_DELIVERABLE' &&
-            details.limitCode !== 'MAX_SPEND_REACHED' &&
-            targetUser
-        ) {
-            setupUrl = await fetchSetupUrl(targetUser);
-        }
-
-        let topUpUrl = details.topUpUrl;
-        if (!topUpUrl && details.limitCode === 'CREDITS_EXHAUSTED') {
-            topUpUrl = await fetchAgentCheckoutLink(details.email, 'mcp');
-        }
-
-        return buildUnifiedLimitError({
-            code: details.limitCode,
-            setupUrl,
-            topUpUrl,
-            overageRateUsd: details.overageRateUsd,
-            upgradeUrl: details.upgradeUrl,
-            renewsAt: details.renewsAt,
-            usage: details.usage,
-            payg: details.payg,
-            agentCheckout: details.agentCheckout,
-        });
+        return await buildNonChatGptCreditLimitResponse(err, userId);
     }
     // Not an access error — fall through to generic handling
     const msg = err.response?.data?.error?.message || err.response?.data?.message || err.message;
@@ -582,33 +683,5 @@ export async function handleTrialCreditExhaustion(
         return buildChatGptLimitResponse(err);
     }
 
-    const details = extractLimitDetails(err, sessionUserId);
-    let setupUrl = details.setupUrl;
-    const targetUser = details.email || sessionUserId;
-    if (
-        !setupUrl &&
-        details.limitCode !== 'TRIAL_EXHAUSTED' &&
-        details.limitCode !== 'PLAN_REQUIRED_FOR_DELIVERABLE' &&
-        details.limitCode !== 'MAX_SPEND_REACHED' &&
-        targetUser
-    ) {
-        setupUrl = await fetchSetupUrl(targetUser);
-    }
-
-    let topUpUrl = details.topUpUrl;
-    if (!topUpUrl && details.limitCode === 'CREDITS_EXHAUSTED') {
-        topUpUrl = await fetchAgentCheckoutLink(details.email, 'mcp');
-    }
-
-    return buildUnifiedLimitError({
-        code: details.limitCode,
-        setupUrl,
-        topUpUrl,
-        overageRateUsd: details.overageRateUsd,
-        upgradeUrl: details.upgradeUrl,
-        renewsAt: details.renewsAt,
-        usage: details.usage,
-        payg: details.payg,
-        agentCheckout: details.agentCheckout,
-    });
+    return await buildNonChatGptCreditLimitResponse(err, sessionUserId);
 }

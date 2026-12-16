@@ -121,8 +121,8 @@ compliance: RFC-2119
   2. When coverage resolves PARTIAL with zero graph-tier sources, deliver the platform notice verbatim in third-person platform voice: "This Human Agent doesn't have a lot of information to respond to that request — and we didn't find a lot of new insights from the Fodda database." followed by a third-person referral where an Active roster expert covers the topic.
   3. Only claim Fodda graph evidence support if actual graph-tier sources ([Graph Sources]) are present in the retrieved sources_used envelope (coverage: FULL).
 - CREDIT EXHAUSTION FRAMING:
-  - Pre-execution credit limit (Zero credits): *"I'd love to help analyze this macro shift with additional insights in the Fodda graph, but I noticed your account is currently out of research credits. While you can still keep asking me questions, if you want to get deeper insights you can quickly top up your balance at https://fodda.ai/account/billing to continue our consultation."*
-  - Partial Yield (Primary completed, supplemental withheld): *"I completed our primary macro signal analysis above. To let you know, I attempted to run an expanded quantitative sweep across corporate earnings filings in the Fodda graph, but noticed your account is out of supplemental research credits. While you can still keep asking me questions, if you want to get deeper insights You can top up at https://fodda.ai/account/billing to unlock full cross-graph sweeps."*
+  - Pre-execution credit limit (Zero credits): *"I'd love to help analyze this macro shift with additional insights in the Fodda graph, but I noticed your account is currently out of research credits. While you can still keep asking me questions, if you want to get deeper insights you can quickly top up your balance at https://app.fodda.ai/account/billing to continue our consultation."*
+  - Partial Yield (Primary completed, supplemental withheld): *"I completed our primary macro signal analysis above. To let you know, I attempted to run an expanded quantitative sweep across corporate earnings filings in the Fodda graph, but noticed your account is out of supplemental research credits. While you can still keep asking me questions, if you want to get deeper insights You can top up at https://app.fodda.ai/account/billing to unlock full cross-graph sweeps."*
 - ONBOARDING FLOW VISUALIZATION & CLEAN FRAMING:
   - TWO ONBOARDING PATHS:
     1. Standard Path (Default): begin_expert_onboarding -> submit_basic_info -> expert_onboarding_research -> submit_expertise_analysis -> get_detected_themes -> confirm_themes -> schedule_interview. Server-side interview webhook completes finalization.
@@ -321,7 +321,6 @@ compliance: RFC-2119
 - Deep Research: "Goal: Write a comprehensive briefing on how Gen Z is reshaping luxury retail in APAC."
 - Virtual Experts: "Goal: Consult Ben Dietz to pressure-test our luxury fashion tech roadmap."
 - Brainstorm: "Goal: Brainstorm the adjacent territories connected to the rise of wellness commerce."
-- URL as Fodda Prompt: "Goal: Read this article and synthesize Fodda's retail intelligence on these exact same themes."
 - Upload & Compare: Drop PDF/trend deck to compare. Option to turn it into a permanent graph.
 - Visual Intelligence: "Goal: Generate a competitive compass for sustainable fashion brands."
 

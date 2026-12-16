@@ -5,6 +5,19 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.174] - 2026-12-16
+
+### Changed
+- **Phase 0 (`read_url` prompt cleanup) & Phase 1C lockstep (`BASE_LIMIT_REACHED`, $0 Base copy, Claude 80% notice) (`src/systemPrompt.ts`, `src/errorHandling.ts`, `src/toolHandlers.ts`, `src/test_limit_and_credit_card_capture.ts`):**
+  - **Phase 0 prompt cleanup (`src/systemPrompt.ts`):** Removed the leftover `URL as Fodda Prompt` line from `CapabilitiesCatalog` and fixed broken `https://fodda.ai/account/billing` links to `https://app.fodda.ai/account/billing` in `CREDIT EXHAUSTION FRAMING`.
+  - **Lockstep error classification (`src/errorHandling.ts`):**
+    - Preferred structured error codes (`error.code`, `data.code`) over prose `error` strings across `classifyAccessError()`, `buildChatGptLimitResponse()`, and `extractLimitDetails()`.
+    - Added `BASE_LIMIT_REACHED` to `classifyAccessError()` (mapped to `'credits'`, never `'forbidden'`) and `buildUnifiedLimitError()` (`UPGRADE_TO_STRATEGIST`, `"You've used all 50 monthly credits on Base. Upgrade to Strategist at https://app.fodda.ai/?view=billing to continue now, or wait for your next monthly renewal."`).
+    - Updated `DAILY_LIMIT_EXCEEDED` matching for `25-call` / `25/day` / `daily burst limit` alongside `50-call`.
+    - Replaced stale Base overage promises across `DAILY_LIMIT_EXCEEDED`, `PLAN_LIMIT_EXCEEDED`, and `CREDITS_EXHAUSTED` with trigger-split `$0` Base copy (`25/day` daily cap vs `50/50` cardless exhaustion) + `setupUrl`, and suppressed `fetchAgentCheckoutLink()` (`/api/account/checkout/agent-session`) on `CREDITS_EXHAUSTED` for Base accounts.
+  - **Usage warnings & Cost Silence (`src/toolHandlers.ts`):** Un-gated `sessionSource === 'claude'` in `appendUsageWarning()` (and preserved `_usage_status` / `_credit_warning` on `claude` in `sanitizeForScopedClient()`) for non-pricing card-save renewal notices with zero `$` figures; fixed `"daily burst limit of 50 calls"` → `25`, `https://app.fodda.ai/billing` → `https://app.fodda.ai/account/billing`, and removed `"enable pay-as-you-go overage"`. Kept `/chatgpt` strictly commerce-free (`https://app.fodda.ai/account`, zero Stripe links, zero pricing).
+  - **Verification:** `npm run build` exited 0 (`wrote tools-manifest.json — 53 tools (24 billable, 29 free) [Cost Silence Guard Passed]`); `npx tsx src/test_limit_and_credit_card_capture.ts`, `npx tsx src/test_bounded_meter_and_card_gate.ts`, `npx tsx src/test_pricing_cache_alignment.ts`, and `npx tsx src/test_search_graph_quality.ts` all passed.
+
 ## [1.46.173] - 2026-12-16
 
 ### Removed
