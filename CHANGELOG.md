@@ -5,6 +5,15 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.175] - 2026-12-16
+
+### Added & Changed
+- **Phase 2 Step 2 — Pre-flight Ask reservation, `X-Fodda-Ask-Id` propagation, and `pricingCache.ts` / `get_my_account` ledger cutover (`src/foddaClient.ts`, `src/pricingCache.ts`, `src/toolHandlers.ts`, `src/test_asks_reservation_cutover.ts`):**
+  - **`X-Fodda-Ask-Id` propagation (`src/foddaClient.ts`):** Added `AsyncLocalStorage`-backed ask context (`runWithAskId`, `getCurrentAskId`, `markCurrentAskSettled`, `isCurrentAskSettled`), injected `X-Fodda-Ask-Id` on every outbound `foddaRequest()`, and bypassed the query cache for `/v1/asks/*` routes.
+  - **Pre-flight reservation & ledger settlement (`src/pricingCache.ts`):** Added `reserveAskUnits()` (`POST /v1/asks/reserve`, fail-fast on `402`/`403`/`BASE_LIMIT_REACHED`/`INSUFFICIENT_ASKS`/`CREDITS_EXHAUSTED`, fail-open on `404`/5xx) and `releaseAskUnits()` (`POST /v1/asks/release`). Cut over `chargeQuery()` to settle via `POST /v1/asks/settle` when an `askId` is active (with automatic fallback to `POST /v1/research/meter` on `404`/`ASK_NOT_FOUND`), returning `asksCharged` / `asksRemaining` / `askId` alongside backward-compatible `apiCallsCharged` / `apiCallsRemaining`. Added `asks` alongside `apiCalls` in `getToolCostSummary()`.
+  - **Tool wrapper & `get_my_account` cutover (`src/toolHandlers.ts`):** Wrapped `server.tool` inside `createServer()` to automatically reserve asks before billable tool execution, run handlers inside `runWithAskId(askId, ...)`, fail fast via `handleAccessError()` when blocked, and release unsettled reservations on error/exit. Updated `get_my_account` to fetch `GET /v1/asks/summary` in parallel with `GET /v1/account` (fail-open) and surface canonical ledger fields (`asks_remaining`, `asks_monthly_allowance`, `asks_included_remaining`, `asks_rollover_remaining`, `asks_reserved`, `asks_used_this_cycle`, `asks_overage_this_cycle`, `cycle_end`, `data_partner_attribution`).
+  - **Verification:** `npm run build` exited 0 (`wrote tools-manifest.json — 53 tools (24 billable, 29 free) [Cost Silence Guard Passed]`); `npx tsx src/test_asks_reservation_cutover.ts` (8/8), `npx tsx src/test_bounded_meter_and_card_gate.ts`, `npx tsx src/test_pricing_cache_alignment.ts` (29/29), and `npx tsx src/test_limit_and_credit_card_capture.ts` all passed.
+
 ## [1.46.174] - 2026-12-16
 
 ### Changed

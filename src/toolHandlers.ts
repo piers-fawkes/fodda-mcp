@@ -43,7 +43,8 @@ import { buildSystemPrompt, BRAND_INTELLIGENCE_RENDERING_SPEC, FODDA_HOUSE_VISUA
 import type { AccountProfile } from './systemPrompt.js';
 import { computeLifecycle, computeMomentum, isFastMover, enrichEvidence, enrichVoice, enrichVoices, reconcileFreshnessDays, rankAndFilterEvidence, GRAPH_BADGES, getFoddaTheme, getSupplementalTheme, isPlaceholderPlace, cleanTruncateWhyNow } from './enrichment.js';
 import { handleAccessError, handleTrialCreditExhaustion, classifyAccessError } from './errorHandling.js';
-import { chargeQuery, boundedChargeQuery, getQueryPricing, getToolCostSummary, FIRST_OVERAGE_CHARGE_NOTICE_BLOCK, FIRST_OVERAGE_CHARGE_NOTICE_TEXT, type ChargeQueryParams } from './pricingCache.js';
+import { chargeQuery, boundedChargeQuery, reserveAskUnits, releaseAskUnits, getQueryPricing, getQueryTypeForTool, getQueryPrice, getToolCostSummary, FIRST_OVERAGE_CHARGE_NOTICE_BLOCK, FIRST_OVERAGE_CHARGE_NOTICE_TEXT, type ChargeQueryParams } from './pricingCache.js';
+import { runWithAskId, isCurrentAskSettled } from './foddaClient.js';
 import { callOutputSkills, buildSkillInput, discoverSkillTools, executeSkillTool, mapSkillError } from './skillClient.js';
 import type { SkillConfig, SkillResult, DiscoveredSkill } from './skillClient.js';
 import { createSessionTracker, postToSlack } from './sessionTracker.js';
@@ -1482,6 +1483,82 @@ export async function createServer(
     });
     (server as any)._sessionTracker = sessionTracker;
 
+    // ── Phase 2 Step 2: Pre-flight Ask reservation + X-Fodda-Ask-Id propagation ──
+    // Wraps every registered MCP tool handler so billable tools atomically reserve
+    // asks via POST /v1/asks/reserve before doing work, propagate X-Fodda-Ask-Id on
+    // every downstream foddaRequest() via AsyncLocalStorage, and release reserved
+    // asks if the tool fails or exits without settling.
+    const rawServerTool = server.tool.bind(server);
+    (server as any).tool = (...toolArgs: any[]) => {
+        const toolName = typeof toolArgs[0] === 'string' ? toolArgs[0] : '';
+        const handlerIdx = toolArgs.length - 1;
+        const origHandler = toolArgs[handlerIdx];
+        if (typeof origHandler === 'function' && toolName) {
+            toolArgs[handlerIdx] = async (args: any, extra: any) => {
+                const queryTypeCode = getQueryTypeForTool(toolName, args);
+                const price = queryTypeCode ? getQueryPrice(queryTypeCode) : 0;
+                const shouldReserve = Boolean(queryTypeCode && price > 0 && !sptCtx && apiKey);
+                const askId = `ask_${crypto.randomUUID()}`;
+
+                let reserved = false;
+                if (shouldReserve && queryTypeCode) {
+                    const res = await reserveAskUnits({
+                        askId,
+                        queryTypeCode,
+                        asks: price,
+                        apiKey,
+                        userId: resolveUserId(userId),
+                        channel: 'mcp',
+                        metadata: { tool: toolName },
+                        foddaRequest,
+                    });
+                    if (res.blocked) {
+                        const syntheticErr = {
+                            response: {
+                                status: res.statusCode || 402,
+                                data: {
+                                    error: res.code || 'INSUFFICIENT_ASKS',
+                                    code: res.code || 'INSUFFICIENT_ASKS',
+                                    message: res.message || 'Insufficient asks balance.',
+                                },
+                            },
+                        };
+                        return handleAccessError(syntheticErr, toolName, sessionSource);
+                    }
+                    reserved = res.reserved;
+                }
+
+                return runWithAskId(askId, async () => {
+                    try {
+                        const result = await origHandler(args, extra);
+                        if (reserved && !isCurrentAskSettled()) {
+                            void releaseAskUnits({
+                                askId,
+                                apiKey,
+                                userId: resolveUserId(userId),
+                                reason: result?.isError ? 'tool_returned_error' : 'tool_unsettled',
+                                foddaRequest,
+                            });
+                        }
+                        return result;
+                    } catch (err) {
+                        if (reserved && !isCurrentAskSettled()) {
+                            void releaseAskUnits({
+                                askId,
+                                apiKey,
+                                userId: resolveUserId(userId),
+                                reason: 'tool_threw_error',
+                                foddaRequest,
+                            });
+                        }
+                        throw err;
+                    }
+                });
+            };
+        }
+        return (rawServerTool as any)(...toolArgs);
+    };
+
     // Automatically instrument and time every MCP tool handler execution
     const originalServerTool = server.tool.bind(server);
     (server as any).tool = (name: string, ...args: any[]) => {
@@ -1658,7 +1735,10 @@ export async function createServer(
             const contextCardPromise = fetchUserContextCard(USER_CONTEXT_TIMEOUT_MS);
             try {
                 // Fetch fresh account data from /v1/account (with fallback to /v1/graphs?view=mcp during deployment rollover)
-                // in parallel with GET /v1/user/context (non-blocking, 1.5s timeout, fail-open, 0 API calls billed).
+                // in parallel with GET /v1/asks/summary (canonical Firestore ledger, fail-open) and GET /v1/user/context (non-blocking, 1.5s timeout, fail-open, 0 API calls billed).
+                const asksSummaryPromise = apiKey
+                    ? foddaRequest('GET', '/v1/asks/summary', apiKey, userId).catch(() => null)
+                    : Promise.resolve(null);
                 let data: any;
                 try {
                     data = await foddaRequest('GET', '/v1/account', apiKey, userId);
@@ -1669,8 +1749,10 @@ export async function createServer(
                         throw e;
                     }
                 }
-                const contextCard = await contextCardPromise;
+                const [contextCard, asksSummary] = await Promise.all([contextCardPromise, asksSummaryPromise]);
                 const account = data?._account;
+                const ledgerBalance = asksSummary?.balance;
+                const ledgerAvailable = typeof asksSummary?.availableAsks === 'number' ? asksSummary.availableAsks : undefined;
 
                 if (!account) {
                     return {
@@ -1695,12 +1777,31 @@ export async function createServer(
                 sessionTracker.setZeroQueryRetention(isZero);
 
                 const isScopedConnector = sessionSource === 'chatgpt' || sessionSource === 'claude';
+                const effectiveRemaining = ledgerAvailable ?? account.tokens_remaining ?? account.credits ?? 'unknown';
+                const effectiveTotal = (typeof ledgerBalance?.monthlyAllowance === 'number' && ledgerBalance.monthlyAllowance > 0)
+                    ? ledgerBalance.monthlyAllowance
+                    : (account.tokens_total ?? account.monthlyQueryLimit ?? 'unknown');
                 const status: Record<string, any> = {
                     plan: account.plan || 'Unknown',
                     queryRetention: account.query_retention || (isZero ? 'zero (contract)' : 'standard'),
-                    api_calls_remaining: account.tokens_remaining ?? account.credits ?? 'unknown',
-                    api_calls_total: account.tokens_total ?? account.monthlyQueryLimit ?? 'unknown',
+                    asks_remaining: effectiveRemaining,
+                    asks_monthly_allowance: effectiveTotal,
+                    api_calls_remaining: effectiveRemaining,
+                    api_calls_total: effectiveTotal,
                 };
+                if (ledgerBalance) {
+                    status.asks_included_remaining = ledgerBalance.includedRemaining;
+                    status.asks_rollover_remaining = ledgerBalance.rolloverRemaining;
+                    status.asks_reserved = ledgerBalance.reservedAsks;
+                    status.asks_used_this_cycle = ledgerBalance.usedThisCycle;
+                    if (ledgerBalance.overageAsksThisCycle > 0) {
+                        status.asks_overage_this_cycle = ledgerBalance.overageAsksThisCycle;
+                    }
+                    if (ledgerBalance.cycleEnd) status.cycle_end = ledgerBalance.cycleEnd;
+                }
+                if (Array.isArray(asksSummary?.data_partner_attribution) && asksSummary.data_partner_attribution.length > 0) {
+                    status.data_partner_attribution = asksSummary.data_partner_attribution;
+                }
                 // Flag overage status when tokens_remaining is negative (overage billing active)
                 if (typeof status.api_calls_remaining === 'number' && status.api_calls_remaining < 0) {
                     status.overage_active = true;

@@ -5,9 +5,38 @@
  * Prevents circular imports between index.ts, toolHandlers.ts, and skillClient.ts.
  */
 import crypto from 'crypto';
+import { AsyncLocalStorage } from 'async_hooks';
 import axios from 'axios';
 import { cacheGet, cacheSet, getCacheStats, cacheClear, clearCache } from './queryCache.js';
 import * as queryCache from './queryCache.js';
+
+// ---------------------------------------------------------------------------
+// Per-Ask AsyncLocalStorage context (X-Fodda-Ask-Id propagation)
+// ---------------------------------------------------------------------------
+
+interface AskContext {
+    askId: string;
+    settled: boolean;
+}
+
+const askContextStorage = new AsyncLocalStorage<AskContext>();
+
+export function runWithAskId<T>(askId: string, fn: () => Promise<T>): Promise<T> {
+    return askContextStorage.run({ askId, settled: false }, fn);
+}
+
+export function getCurrentAskId(): string | undefined {
+    return askContextStorage.getStore()?.askId;
+}
+
+export function markCurrentAskSettled(): void {
+    const store = askContextStorage.getStore();
+    if (store) store.settled = true;
+}
+
+export function isCurrentAskSettled(): boolean {
+    return Boolean(askContextStorage.getStore()?.settled);
+}
 
 export const API_BASE_URL = process.env.FODDA_API_URL || 'https://api.fodda.ai';
 export const WEBSITE_BASE_URL = process.env.WEBSITE_BASE_URL || 'https://www.fodda.ai';
@@ -109,16 +138,18 @@ export async function foddaRequest(
     requestId?: string,
     source?: string,
     spt?: string,
-    client?: string
+    client?: string,
+    askId?: string
 ): Promise<any> {
     const isPublicSupplemental = path.startsWith('/v1/supplemental/') || path.startsWith('/api/supplemental/');
     const isInternalOnboardingRoute = path.startsWith('/v1/onboarding/magic-link');
+    const isAsksRoute = path.startsWith('/v1/asks/');
     const authScope = isPublicSupplemental
         ? 'public'
         : crypto.createHash('sha256').update(apiKey || userId || 'anon').digest('hex').substring(0, 16);
 
     // ── Cache check ──
-    if (!isInternalOnboardingRoute) {
+    if (!isInternalOnboardingRoute && !isAsksRoute) {
         const cached = cacheGet(method, path, body, authScope);
         if (cached !== null) return cached;
     }
@@ -155,6 +186,8 @@ export async function foddaRequest(
         headers['X-Onboarding-Session'] = 'pre_auth_mcp';
     }
     if (requestId) headers['X-Request-Id'] = requestId;
+    const resolvedAskId = askId || getCurrentAskId();
+    if (resolvedAskId) headers['X-Fodda-Ask-Id'] = resolvedAskId;
     if (source) {
         headers['X-Fodda-Source'] = source;
     } else if (headers['X-Onboarding-Session'] === 'pre_auth_mcp' || (body && typeof body === 'object' && body.intakeSource === 'mcp_conversational')) {
@@ -201,7 +234,7 @@ export async function foddaRequest(
     console.error(`[foddaRequest] ${method} ${path} completed in ${latencyMs}ms`);
 
     // ── Cache store ──
-    if (!isInternalOnboardingRoute) {
+    if (!isInternalOnboardingRoute && !isAsksRoute) {
         cacheSet(method, path, body, response.data, authScope);
     }
 

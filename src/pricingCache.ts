@@ -13,6 +13,7 @@
  */
 
 import { randomUUID } from 'crypto';
+import { getCurrentAskId, markCurrentAskSettled } from './foddaClient.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -659,13 +660,14 @@ export function getAllPricing(): QueryPricing[] {
  * get_my_account). Sourced from the same pricing table so it never drifts.
  * Includes explicit tool + mode mapping for multi-price tools.
  */
-export function getToolCostSummary(): Array<{ tool: string; mode?: string; name: string; apiCalls: number }> {
+export function getToolCostSummary(): Array<{ tool: string; mode?: string; name: string; asks: number; apiCalls: number }> {
     return getAllPricing()
         .filter(p => p.apiCallsCharged > 0 && !!p.mcpToolName)
         .map(p => ({
             tool: p.mcpToolName,
             ...(p.mode ? { mode: p.mode } : {}),
             name: p.queryTypeName,
+            asks: p.apiCallsCharged,
             apiCalls: p.apiCallsCharged
         }));
 }
@@ -692,12 +694,154 @@ export function getPricingCacheInfo(): { source: string; count: number; lastFetc
 // Query-Level Billing
 // ---------------------------------------------------------------------------
 
+export interface DataPartnerAttribution {
+    partnerId: string;
+    partnerName?: string;
+    partnerType?: 'expert' | 'publisher' | 'institution' | 'graph';
+    graphId?: string;
+    weight?: number;
+}
+
+export interface ReserveAskParams {
+    askId?: string;
+    queryTypeCode: string;
+    asks?: number;
+    apiKey: string;
+    userId: string;
+    channel?: 'chat' | 'mcp' | 'api' | 'walk_and_talk' | 'deliverable';
+    dataPartner?: DataPartnerAttribution[];
+    metadata?: Record<string, unknown>;
+    foddaRequest: (method: 'GET' | 'POST', path: string, apiKey: string, userId: string, body?: any, requestId?: string, source?: string, spt?: string) => Promise<any>;
+}
+
+export interface ReserveAskResult {
+    reserved: boolean;
+    askId: string;
+    reservedAsks: number;
+    availableAsks?: number;
+    idempotent?: boolean;
+    /** True when blocked due to insufficient balance / Base limit / 402 / 403 */
+    blocked?: boolean;
+    statusCode?: number;
+    code?: string;
+    message?: string;
+    /** True when /v1/asks/reserve returned 404 or transient error (fail-open fallback) */
+    fallback?: boolean;
+}
+
+export interface SettleAskParams {
+    askId: string;
+    actualAsks?: number;
+    apiKey: string;
+    userId: string;
+    dataPartner?: DataPartnerAttribution[];
+    metadata?: Record<string, unknown>;
+    foddaRequest: (method: 'GET' | 'POST', path: string, apiKey: string, userId: string, body?: any, requestId?: string, source?: string, spt?: string) => Promise<any>;
+}
+
+export interface ReleaseAskParams {
+    askId: string;
+    apiKey: string;
+    userId: string;
+    reason?: string;
+    foddaRequest: (method: 'GET' | 'POST', path: string, apiKey: string, userId: string, body?: any, requestId?: string, source?: string, spt?: string) => Promise<any>;
+}
+
+/**
+ * Pre-flight atomic reservation via POST /v1/asks/reserve.
+ * Idempotent on `ask_id`. Fails fast on 402/403 (insufficient asks / BASE_LIMIT_REACHED),
+ * and fails open with `fallback: true` if `/v1/asks/reserve` is unavailable (404/5xx).
+ */
+export async function reserveAskUnits(params: ReserveAskParams): Promise<ReserveAskResult> {
+    const askId = params.askId || `ask_${randomUUID()}`;
+    const asks = params.asks !== undefined ? params.asks : getQueryPrice(params.queryTypeCode);
+    if (asks <= 0) {
+        return { reserved: false, askId, reservedAsks: 0 };
+    }
+
+    const body: Record<string, any> = {
+        ask_id: askId,
+        asks,
+        channel: params.channel || 'mcp',
+        ask_type: params.queryTypeCode,
+    };
+    if (params.dataPartner?.length) body.data_partner = params.dataPartner;
+    if (params.metadata) body.metadata = params.metadata;
+
+    try {
+        const res = await params.foddaRequest('POST', '/v1/asks/reserve', params.apiKey, params.userId, body, askId);
+        return {
+            reserved: true,
+            askId: res?.ask?.askId || askId,
+            reservedAsks: res?.ask?.reservedAsks ?? asks,
+            ...(typeof res?.availableAsks === 'number' ? { availableAsks: res.availableAsks } : {}),
+            idempotent: Boolean(res?.idempotent),
+        };
+    } catch (err: any) {
+        const status = err?.response?.status;
+        const errData = err?.response?.data || {};
+        const code = String(errData?.code || errData?.error || '');
+        const message = String(errData?.message || err?.message || 'Ask reservation failed');
+
+        // Hard balance/tier blocks must stop execution before expensive work starts
+        if (status === 402 || status === 403 || code === 'BASE_LIMIT_REACHED' || code === 'INSUFFICIENT_ASKS' || code === 'CREDITS_EXHAUSTED') {
+            return {
+                reserved: false,
+                askId,
+                reservedAsks: 0,
+                blocked: true,
+                statusCode: status || 402,
+                code: code || 'INSUFFICIENT_ASKS',
+                message,
+            };
+        }
+
+        // Pre-rollout 404 or transient 5xx: fail-open so MCP continues via legacy meter path
+        console.error(`[reserveAskUnits] Fallback (status=${status ?? 'network'}) for ${params.queryTypeCode} [${askId}]: ${message}`);
+        return {
+            reserved: false,
+            askId,
+            reservedAsks: 0,
+            fallback: true,
+            ...(typeof status === 'number' ? { statusCode: status } : {}),
+            ...(code ? { code } : {}),
+            message,
+        };
+    }
+}
+
+/**
+ * Release a previously reserved ask via POST /v1/asks/release (no charge).
+ */
+export async function releaseAskUnits(params: ReleaseAskParams): Promise<{ released: boolean; error?: string }> {
+    if (!params.askId) return { released: false };
+    try {
+        await params.foddaRequest(
+            'POST',
+            '/v1/asks/release',
+            params.apiKey,
+            params.userId,
+            { ask_id: params.askId, reason: params.reason || 'tool_error' },
+            `release_${params.askId}`
+        );
+        return { released: true };
+    } catch (err: any) {
+        const msg = err?.response?.data?.message || err?.message || 'unknown error';
+        console.error(`[releaseAskUnits] Failed to release ask ${params.askId}: ${msg}`);
+        return { released: false, error: msg };
+    }
+}
+
 export interface ChargeQueryParams {
     queryTypeCode: string;
     apiKey: string;
     userId: string;
     query?: string;
     graphsSearched?: string[];
+    /** Optional pre-flight ask_id (defaults to active AsyncLocalStorage askId if set). */
+    askId?: string;
+    /** Optional data_partner attribution records for /v1/asks/settle. */
+    dataPartner?: DataPartnerAttribution[];
     /** When set, this is an anonymous SPT session — settle by charging the SPT, not credits. */
     spt?: string | undefined;
     /**
@@ -716,6 +860,9 @@ export interface ChargeQueryResult {
     charged: boolean;
     apiCallsCharged: number;
     apiCallsRemaining?: number;
+    asksCharged?: number;
+    asksRemaining?: number;
+    askId?: string;
     firstOverageChargeNotice?: boolean;
     overageNoticeText?: string;
     error?: string;
@@ -733,13 +880,14 @@ export interface ChargeQueryResult {
  * For paid users — fires the meter call (fire-and-forget, non-blocking).
  */
 export async function chargeQuery(params: ChargeQueryParams): Promise<ChargeQueryResult> {
-    const { queryTypeCode, apiKey, userId, query, graphsSearched, foddaRequest, spt, billableUnitsOverride } = params;
+    const { queryTypeCode, apiKey, userId, query, graphsSearched, foddaRequest, spt, billableUnitsOverride, dataPartner } = params;
+    const resolvedAskId = params.askId || getCurrentAskId();
 
     // Per brief: "Zero means free. If the count is 0 or missing, charge nothing and log console.error"
     if (billableUnitsOverride !== undefined) {
         if (billableUnitsOverride <= 0) {
             console.error(`[chargeQuery] ${queryTypeCode} completed with 0 billable units (override=${billableUnitsOverride}) — zero means free (uncharged).`);
-            return { charged: false, apiCallsCharged: 0 };
+            return { charged: false, apiCallsCharged: 0, asksCharged: 0 };
         }
     }
 
@@ -747,7 +895,63 @@ export async function chargeQuery(params: ChargeQueryParams): Promise<ChargeQuer
 
     // Free query types — no charge
     if (price === 0) {
-        return { charged: false, apiCallsCharged: 0 };
+        return { charged: false, apiCallsCharged: 0, asksCharged: 0 };
+    }
+
+    // Phase 2 Step 2 cutover: when an ask_id is active and this is not an anonymous SPT session,
+    // settle against the canonical Firestore ledger via POST /v1/asks/settle first.
+    // Falls back to POST /v1/research/meter if /v1/asks/settle returns 404 or ASK_NOT_FOUND.
+    if (resolvedAskId && !spt) {
+        try {
+            const settleBody: Record<string, any> = {
+                ask_id: resolvedAskId,
+                actual_asks: price,
+                metadata: {
+                    queryTypeCode,
+                    ...(query ? { query } : {}),
+                    ...(graphsSearched?.length ? { graphs_searched: graphsSearched } : {}),
+                },
+            };
+            if (dataPartner?.length) settleBody.data_partner = dataPartner;
+
+            const settleResult = await foddaRequest(
+                'POST',
+                '/v1/asks/settle',
+                apiKey,
+                userId,
+                settleBody,
+                `settle_${resolvedAskId}`
+            );
+            markCurrentAskSettled();
+            const remaining = typeof settleResult?.availableAsks === 'number'
+                ? settleResult.availableAsks
+                : settleResult?.balance?.includedRemaining;
+            const firstNotice = Boolean(settleResult?.first_overage_charge_notice);
+            const overageNoticeText = firstNotice
+                ? (typeof settleResult?.overage_notice === 'string' && settleResult.overage_notice.trim()
+                    ? settleResult.overage_notice.trim()
+                    : FIRST_OVERAGE_CHARGE_NOTICE_TEXT)
+                : undefined;
+
+            console.error(`[chargeQuery] Settled ${price} asks for ${queryTypeCode} [${resolvedAskId}]. Remaining: ${remaining ?? 'unknown'}`);
+            return {
+                charged: true,
+                apiCallsCharged: price,
+                apiCallsRemaining: remaining,
+                asksCharged: price,
+                asksRemaining: remaining,
+                askId: resolvedAskId,
+                ...(firstNotice ? { firstOverageChargeNotice: true, overageNoticeText } : {}),
+            };
+        } catch (settleErr: any) {
+            const status = settleErr?.response?.status;
+            const errCode = String(settleErr?.response?.data?.code || settleErr?.response?.data?.error || '');
+            if (status === 404 || errCode === 'ASK_NOT_FOUND') {
+                console.error(`[chargeQuery] /v1/asks/settle unavailable (${status ?? errCode}) for ${resolvedAskId} — falling back to /v1/research/meter.`);
+            } else {
+                console.error(`[chargeQuery] /v1/asks/settle failed (${status ?? 'network'} ${errCode}) for ${resolvedAskId} — falling back to /v1/research/meter.`);
+            }
+        }
     }
 
     // All accounts (paid and new individual trial planCode 13) use the meter endpoint.
