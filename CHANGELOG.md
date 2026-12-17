@@ -5,6 +5,26 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.177] - 2026-12-17
+
+### Added & Changed
+- **Public US Consumer Intelligence Layer (`us_consumer_profile`) via `get_supplemental_context` (`src/toolHandlers.ts`, `src/toolGuide.ts`, `src/systemPrompt.ts`, `tools-manifest.json`, `src/test_us_consumer_profile.ts`):**
+  - Extended `get_supplemental_context` with optional `sources`, `consumer_profile_view` (`"audience_sizing" | "category_spend" | "income_migration" | "credit_stress"`), `geography`, and `segment` parameters (zero new standalone tools, zero new required params, Cost Silence enforced).
+  - Routed direct `consumer_profile_view` (or exclusive `sources: ["us_consumer_profile"]`) calls to `POST /v1/supplemental/us-consumer-profile` via HMAC-signed `foddaRequest`, returning synchronously with a non-strippable **Source & Data Basis** Markdown provenance footer (`formatUsConsumerProfileProvenanceFooter`) built from `provenance_by_metric` and `caveats[]`.
+  - Preserved async `POST /v1/supplemental/context` routing for unified multi-source pulls and appended the **Source & Data Basis** footer whenever `demographic_context.consumer_intelligence` is present.
+  - Updated `src/toolGuide.ts`, `src/systemPrompt.ts`, and `tools-manifest.json` to signpost `us_consumer_profile` for US generation sizing, renter vs. owner splits, family life-stage over-indexing, BLS CE 2025 category share-of-wallet, IRS SOI metro income migration, and household credit stress.
+  - **Live Verification (`https://api.fodda.ai`):** `npm run build` exited 0 (`wrote tools-manifest.json — 53 tools (24 billable, 29 free) [Cost Silence Guard Passed]`); `npx tsx src/test_us_consumer_profile.ts` passed all 4 live checks (`audience_sizing` 373ms + footer, `category_spend` 76ms + BLS CE 2025 + footer, `income_migration` 59ms + IRS SOI 2023-24 + footer, unified `"Gen Z US housing and dining spend trends"` 8.3s with `demographic_context.consumer_intelligence`).
+
+## [1.46.176] - 2026-12-16
+
+### Added & Changed
+- **`search_graph` `mode: "multi"` (Detailed Ask — Format #1) (`src/toolHandlers.ts`, `src/tools.ts`, `tools-manifest.json`, `src/test_multi_question_search.ts`):**
+  - Extended `search_graph`'s `mode` enum to `['research', 'compare', 'multi']` and added optional `questions?: string[]` (max 5) and `include_synthesis?: boolean` parameters without adding a new standalone MCP tool (Cost Silence enforced).
+  - Routed `mode === 'multi'` to `POST /v1/query/multi` via HMAC-signed `foddaRequest` with a `28,000 ms` MCP deadline budget (`max_time_ms: 25000`), skipping MCP pre-flight Ask reservation and `recordTopicResearchCharge()` so `Fodda API`'s server-side `asksLedger` (`detailed_ask`) is the sole billing authority (zero duplicate billing).
+  - Added `mapUnansweredFollowupsToNextMoves()` to map `unanswered_followups[]` into Fodda MCP's standard `next_moves.moves[]` (`action`, `name`, `description`, `prompt`, `target_tool`), while preserving `ask_id`, `ask_tier`, `duration_ms`, `sub_questions[]`, `structured_tables[]`, `unanswered_followups[]`, `data_partners[]`, and honest `coverage` metadata.
+  - Bumped `TOOL_VERSIONS.search_graph` to `"1.6.0"` and synced `tools-manifest.json`.
+  - **Verification:** `npm run build` exited 0 (`wrote tools-manifest.json — 53 tools (24 billable, 29 free) [Cost Silence Guard Passed]`); `npx tsx src/test_multi_question_search.ts` passed (unit mapping, `mode="multi"` end-to-end payload + zero duplicate billing, default `mode="research"` regression check, and Cost Silence assertions).
+
 ## [1.46.175] - 2026-12-16
 
 ### Added & Changed

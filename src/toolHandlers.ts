@@ -409,6 +409,111 @@ export function buildHeavyDeliverableTriagePacket(opts: {
 }
 
 /**
+ * Render a non-strippable compact **Source & Data Basis** Markdown footer from
+ * `us_consumer_profile` (`provenance_by_metric` + `caveats[]`).
+ * Works for both direct `POST /v1/supplemental/us-consumer-profile` responses and
+ * nested `demographic_context.consumer_intelligence` payloads inside `/v1/supplemental/context`.
+ */
+export function formatUsConsumerProfileProvenanceFooter(profileData: any): string {
+    if (!profileData || typeof profileData !== 'object') return '';
+    const prov = profileData.provenance_by_metric;
+    const caveats: string[] = Array.isArray(profileData.caveats)
+        ? profileData.caveats.filter((c: any) => typeof c === 'string' && c.trim().length > 0)
+        : [];
+
+    const provLines: string[] = [];
+    if (prov && typeof prov === 'object' && !Array.isArray(prov)) {
+        for (const [metric, info] of Object.entries<any>(prov)) {
+            if (!info) continue;
+            if (typeof info === 'string') {
+                provLines.push(`- **${metric}**: ${info}`);
+            } else if (typeof info === 'object') {
+                const parts: string[] = [];
+                if (info.source) parts.push(String(info.source));
+                if (info.vintage) parts.push(`vintage: ${info.vintage}`);
+                if (info.data_basis || info.basis) parts.push(`basis: ${info.data_basis || info.basis}`);
+                if (info.geography_level) parts.push(`geo: ${info.geography_level}`);
+                if (parts.length > 0) {
+                    provLines.push(`- **${metric}**: ${parts.join(' · ')}`);
+                }
+            }
+        }
+    } else if (Array.isArray(prov)) {
+        for (const item of prov) {
+            if (typeof item === 'string' && item.trim()) {
+                provLines.push(`- ${item.trim()}`);
+            } else if (item && typeof item === 'object') {
+                const label = item.metric || item.name || item.source || 'Metric';
+                const parts = [item.source, item.vintage && `vintage: ${item.vintage}`, (item.data_basis || item.basis) && `basis: ${item.data_basis || item.basis}`].filter(Boolean);
+                provLines.push(`- **${label}**: ${parts.join(' · ')}`);
+            }
+        }
+    }
+
+    if (provLines.length === 0 && caveats.length === 0) {
+        return '';
+    }
+
+    const lines: string[] = ['### Source & Data Basis'];
+    if (provLines.length > 0) {
+        lines.push(...provLines);
+    }
+    if (caveats.length > 0) {
+        lines.push('**Caveats & Vintage Notes:**');
+        for (const caveat of caveats) {
+            lines.push(`- ${caveat}`);
+        }
+    }
+    return lines.join('\n');
+}
+
+/**
+ * Map `unanswered_followups[]` returned by `POST /v1/query/multi` into Fodda MCP's
+ * standard `next_moves` structure (`action`, `name`, `description`, `prompt`, `target_tool`)
+ * so hosts (Claude, ChatGPT, Copilot Studio, app.fodda.ai) surface timed-out or partial
+ * prongs as explicit next steps.
+ */
+export function mapUnansweredFollowupsToNextMoves(
+    unansweredFollowups: any[],
+    subQuestions: any[] = [],
+): { moves: Array<{ action: string; name: string; description: string; prompt: string; target_tool: string }> } | undefined {
+    if (!Array.isArray(unansweredFollowups) || unansweredFollowups.length === 0) {
+        return undefined;
+    }
+    const subQuestionById = new Map<string, any>();
+    for (const sq of Array.isArray(subQuestions) ? subQuestions : []) {
+        if (sq?.id) subQuestionById.set(String(sq.id), sq);
+    }
+    const moves = unansweredFollowups
+        .filter((item) => item && typeof item === 'object')
+        .map((item) => {
+            const qId = item.question_id ? String(item.question_id) : '';
+            const matchedSq = qId ? subQuestionById.get(qId) : undefined;
+            const reason = String(item.reason || matchedSq?.status || 'followup');
+            const name = String(item.label || item.name || matchedSq?.question || 'Explore follow-up angle');
+            const prompt = String(item.prompt || matchedSq?.question || name);
+            const description = String(
+                item.description
+                || matchedSq?.coverage_gap
+                || (reason === 'timed_out'
+                    ? 'This sub-question timed out during the parallel pass; run as a focused follow-up.'
+                    : reason === 'no_coverage'
+                        ? 'Limited direct coverage in the initial pass; explore via a focused follow-up.'
+                        : 'Partial coverage in the initial pass; dig deeper with a focused follow-up.')
+            );
+            const target_tool = String(item.tool_hint || item.target_tool || 'search_graph');
+            return {
+                action: reason === 'timed_out' ? 'retry_prong' : 'followup',
+                name,
+                description,
+                prompt,
+                target_tool,
+            };
+        });
+    return moves.length > 0 ? { moves } : undefined;
+}
+
+/**
  * Merge Turn-1 / zero-result recon pivots directly into the existing `next_moves` array
  * (without creating a duplicate follow-up section). When `isZeroResults` is true, also
  * surface `zero_result_recovery` at the top of the payload.
@@ -1497,7 +1602,8 @@ export async function createServer(
             toolArgs[handlerIdx] = async (args: any, extra: any) => {
                 const queryTypeCode = getQueryTypeForTool(toolName, args);
                 const price = queryTypeCode ? getQueryPrice(queryTypeCode) : 0;
-                const shouldReserve = Boolean(queryTypeCode && price > 0 && !sptCtx && apiKey);
+                const isServerBilledMultiSearch = toolName === 'search_graph' && String(args?.mode || '').toLowerCase() === 'multi';
+                const shouldReserve = Boolean(!isServerBilledMultiSearch && queryTypeCode && price > 0 && !sptCtx && apiKey);
                 const askId = `ask_${crypto.randomUUID()}`;
 
                 let reserved = false;
@@ -3102,10 +3208,12 @@ export async function createServer(
     // --- search_graph ---
     server.tool(
         'search_graph',
-        'Cross-graph semantic research across 100+ curated domain libraries, industry reports, expert/analyst knowledge graphs, startups intelligence, and public macroeconomic feeds (FRED, BLS, US Census). Returns structured market signals, case studies, cited evidence, executive and analyst voices, lifecycle stage, a coverage.level signal ("covered" | "thin" | "none"), and structured next_moves. Set startups_only=true (or sector="Startups") to query Fodda\'s startups directory with optional facet filters (type, sector, industry, brand, technology, location, trend, audience, days, limit). Single-pass rule: one search_graph call already covers all relevant graphs — do NOT repeat search_graph with slightly reworded phrasings when coverage.level is "covered" (or coverage.stop_retrying is true); answer directly from the returned rows or pivot to a different tool. Leave graphId/graphs omitted for broad topic queries so Fodda routes across all relevant graphs; only scope to a specific graph when the user names a specific report or library. Presentation rule: never open with an exact-title mismatch disclaimer when semantic matches are returned, and never claim Fodda lacks coverage after a single-graph pass. Recovery rule: only when coverage.level is "none" (empty), retry at most once with a 2-4 keyword noun-only version of the query (or follow agent_action.retry_queries / get_supplemental_context) and disclose any rewrite. Sibling routing: use search_graph as the default first call for topic research; use search_statistics for numerical data points and growth rates; use search_insights for qualitative quotes and expert commentary; use get_earnings_intelligence for corporate earnings calls; use brand_tracker for a specific company or brand; use consult_human_agent for an expert perspective; use get_domain_intelligence only when explicitly scoping to the 7 core PSFK consumer verticals.',
+        'Cross-graph semantic research across 100+ curated domain libraries, industry reports, expert/analyst knowledge graphs, startups intelligence, and public macroeconomic feeds (FRED, BLS, US Census). Returns structured market signals, case studies, cited evidence, executive and analyst voices, lifecycle stage, a coverage.level signal ("covered" | "thin" | "none"), and structured next_moves. Multi-pronged brief rule: when the user asks a multi-pronged market/trend brief (2+ distinct angles such as trend + future size + brand positioning + ingredients/claims), call search_graph with mode="multi" once instead of repeating search_graph multiple times — runs graphs, live supplemental signals, and earnings in a single parallel pass. Set startups_only=true (or sector="Startups") to query Fodda\'s startups directory with optional facet filters (type, sector, industry, brand, technology, location, trend, audience, days, limit). Single-pass rule: one search_graph call already covers all relevant graphs — do NOT repeat search_graph with slightly reworded phrasings when coverage.level is "covered" (or coverage.stop_retrying is true); answer directly from the returned rows or pivot to a different tool. Leave graphId/graphs omitted for broad topic queries so Fodda routes across all relevant graphs; only scope to a specific graph when the user names a specific report or library. Presentation rule: never open with an exact-title mismatch disclaimer when semantic matches are returned, and never claim Fodda lacks coverage after a single-graph pass. Recovery rule: only when coverage.level is "none" (empty), retry at most once with a 2-4 keyword noun-only version of the query (or follow agent_action.retry_queries / get_supplemental_context) and disclose any rewrite. Sibling routing: use search_graph as the default first call for topic research; use search_statistics for numerical data points and growth rates; use search_insights for qualitative quotes and expert commentary; use get_earnings_intelligence for corporate earnings calls; use brand_tracker for a specific company or brand; use consult_human_agent for an expert perspective; use get_domain_intelligence only when explicitly scoping to the 7 core PSFK consumer verticals.',
         {
             query: z.string().describe('Natural-language research query or topic (e.g. "sports leagues lifestyle partnerships", "sustainable packaging"). For macroeconomic or demographic indicators, also query get_supplemental_context.'),
-            mode: z.enum(['research', 'compare']).optional().default('research').describe('Execution mode: "research" for topic research, "compare" for comparative intelligence across categories. Defaults to "research".'),
+            mode: z.enum(['research', 'compare', 'multi']).optional().default('research').describe('Execution mode: "research" for topic research, "compare" for comparative intelligence across categories, or "multi" for multi-pronged market/trend briefs that ask 2–5 distinct questions in one prompt (e.g., trend overview + growth/velocity + brand positioning + bundled ingredients/claims). Runs graphs, evidence, supplemental signals, and earnings in parallel in a single pass and returns per-question coverage plus unanswered_followups. Defaults to "research".'),
+            questions: z.array(z.string()).max(5).optional().describe('Optional explicit sub-questions (2–5) when mode="multi". Omit to let Fodda decompose the query automatically.'),
+            include_synthesis: z.boolean().optional().describe('Optional when mode="multi": if true, include a concise cross-prong executive summary. Defaults to false.'),
             graphs: z.array(z.string()).optional().describe("Optional explicit graph scope: an array of graph IDs. Leave omitted by default for broad queries; only pass when the user explicitly names specific reports or graphs (takes precedence over graphId). Unavailable graph IDs are reported in `unavailable_graphs`."),
             graphId: z.string().optional().describe("Optional single graph ID. Leave omitted by default so Fodda automatically routes across all relevant domain, report, and expert graphs. Only set when the user explicitly names a specific graph or report (call list_graphs to look up IDs)."),
             graph: z.string().optional().describe("Alias for graphId. Leave omitted unless scoping to one named graph."),
@@ -3130,8 +3238,8 @@ export async function createServer(
             skip_skills: z.boolean().optional().describe('If true, skip applying any enabled search enhancement skills for this query only. Use when you want raw, un-enhanced graph results. Default: false.')
         },
         { title: 'Search Knowledge Graph', readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-        async ({ mode, graphs, graphId, graph, graph_id, sector, startups_only, type, industry, brand, technology, location, trend, audience, days, query, userId: uid, limit, use_semantic, include_evidence, include_voices, expand, include_core, skip_skills }: any) => {
-            const SEARCH_GRAPH_TIMEOUT_MS = 25000;
+        async ({ mode, questions, include_synthesis, graphs, graphId, graph, graph_id, sector, startups_only, type, industry, brand, technology, location, trend, audience, days, query, userId: uid, limit, use_semantic, include_evidence, include_voices, expand, include_core, skip_skills }: any) => {
+            const SEARCH_GRAPH_TIMEOUT_MS = mode === 'multi' ? 28000 : 25000;
             const startTime = Date.now();
             const getRemainingTime = () => Math.max(0, SEARCH_GRAPH_TIMEOUT_MS - (Date.now() - startTime));
 
@@ -3163,6 +3271,100 @@ export async function createServer(
             };
 
             const executeSearchGraph = async (): Promise<any> => {
+                // ── Multi-question parallel brief routing (POST /v1/query/multi) ──
+                if (mode === 'multi') {
+                    const resolvedUid = resolveUserId(userId, uid);
+                    logUserQuery(query, 'search', sector ? `multi:${sector}` : 'multi');
+
+                    const multiBody: Record<string, any> = {
+                        query,
+                        max_time_ms: 25000,
+                        include_synthesis: include_synthesis === true,
+                        ...(Array.isArray(questions) && questions.length > 0 ? { questions: questions.slice(0, 5) } : {}),
+                        ...(typeof sector === 'string' && sector.trim() ? { vertical: sector.trim() } : {}),
+                    };
+
+                    // POST /v1/query/multi handles asksLedger reservation/settlement (detailed_ask)
+                    // server-side inside Fodda API — do NOT double-charge inside Fodda MCP.
+                    const apiData: any = await foddaRequest(
+                        'POST',
+                        '/v1/query/multi',
+                        apiKey,
+                        resolvedUid,
+                        multiBody,
+                    );
+
+                    const rawSubQuestions: any[] = Array.isArray(apiData?.sub_questions) ? apiData.sub_questions : [];
+                    const subQuestions = rawSubQuestions.map((sq: any) => ({
+                        id: sq?.id ?? null,
+                        question: sq?.question ?? null,
+                        intent: sq?.intent ?? null,
+                        status: sq?.status ?? 'no_coverage',
+                        layers_used: Array.isArray(sq?.layers_used) ? sq.layers_used : [],
+                        key_findings: Array.isArray(sq?.key_findings) ? sq.key_findings : [],
+                        citations: Array.isArray(sq?.citations) ? sq.citations : [],
+                        coverage_gap: sq?.coverage_gap ?? null,
+                        ...(typeof sq?.duration_ms === 'number' ? { duration_ms: sq.duration_ms } : {}),
+                    }));
+
+                    const structuredTables: any[] = Array.isArray(apiData?.structured_tables) ? apiData.structured_tables : [];
+                    const unansweredFollowups: any[] = Array.isArray(apiData?.unanswered_followups) ? apiData.unanswered_followups : [];
+                    const dataPartners: any[] = Array.isArray(apiData?.data_partners) ? apiData.data_partners : [];
+
+                    const answeredCount = subQuestions.filter((sq) => sq.status === 'answered').length;
+                    const partialCount = subQuestions.filter((sq) => sq.status === 'partial').length;
+                    const timedOutCount = subQuestions.filter((sq) => sq.status === 'timed_out').length;
+                    const noCoverageCount = subQuestions.filter((sq) => sq.status === 'no_coverage').length;
+                    const totalProngs = subQuestions.length;
+
+                    const coverageLevel: 'covered' | 'thin' | 'none' =
+                        totalProngs > 0 && answeredCount === totalProngs
+                            ? 'covered'
+                            : (answeredCount > 0 || partialCount > 0)
+                                ? 'thin'
+                                : 'none';
+
+                    const nextMoves = mapUnansweredFollowupsToNextMoves(unansweredFollowups, subQuestions);
+
+                    const payload: Record<string, any> = {
+                        mode: 'multi',
+                        query,
+                        ask_id: apiData?.ask_id ?? null,
+                        ask_tier: apiData?.ask_tier ?? 'detailed',
+                        duration_ms: typeof apiData?.duration_ms === 'number' ? apiData.duration_ms : (Date.now() - startTime),
+                        coverage: {
+                            level: coverageLevel,
+                            total_questions: totalProngs,
+                            answered: answeredCount,
+                            partial: partialCount,
+                            timed_out: timedOutCount,
+                            no_coverage: noCoverageCount,
+                        },
+                        sub_questions: subQuestions,
+                        structured_tables: structuredTables,
+                        unanswered_followups: unansweredFollowups,
+                        data_partners: dataPartners,
+                        ...(apiData?.executive_summary ? { executive_summary: apiData.executive_summary } : {}),
+                        ...(nextMoves ? { next_moves: nextMoves } : {}),
+                    };
+
+                    if (apiData?._upstream_usage) {
+                        payload._upstream_usage = apiData._upstream_usage;
+                    }
+                    appendUsageWarning(payload, resolvedUid, sessionSource);
+
+                    const finalPayload = (sessionSource === 'chatgpt' || sessionSource === 'claude')
+                        ? sanitizeForScopedClient(payload, sessionSource)
+                        : payload;
+
+                    return {
+                        ...(finalPayload?.next_moves ? { next_moves: finalPayload.next_moves } : {}),
+                        content: [
+                            { type: 'text' as const, text: JSON.stringify(finalPayload, null, 2) },
+                        ],
+                    };
+                }
+
                 // ── Startups routing (GET /v1/startups) ──
                 const isStartupsRoute = startups_only === true || (typeof sector === 'string' && sector.trim().toLowerCase() === 'startups');
                 if (isStartupsRoute) {
@@ -5522,22 +5724,75 @@ export async function createServer(
         'get_supplemental_context',
         'Federated empirical data layer: queries 110+ live institutional and government feeds (FRED, BLS, US Census, World Bank, OECD, WTO, IMF PortWatch, etc.) for real-time macroeconomic indicators, demographic shifts, global trade flows, container shipping & port throughput, maritime chokepoints (Suez, Panama), and retail spending. When citing US retail sales, cite official Headline Retail & Food Services (NAICS 44X72 / FRED RSAFS, ~\\$738B) as the primary retail figure; clearly distinguish from Retail Trade Excl. Food Services (NAICS 44000 / FRED RSXFS, ~\\$646B). When citing consumer spending, report live Monthly Personal Consumption Expenditures (BEA Table T20805 / FRED PCE, ~\\$22.3T through August) with MoM and YoY growth rates rather than quarterly aggregates. Use when verifying macroeconomic benchmarks, checking consumer spending metrics, grounding supply chain or trend hypotheses with empirical statistics, or when knowledge graph coverage is thin. Sibling routing: Use search_graph or get_domain_intelligence for curated consumer trends and brand case studies; use get_supplemental_context when you need authoritative government statistics, port/logistics telemetry, or regional/country economic context. Returns a structured 5-bucket evidence bundle (demand_signals, economic_context, market_data, financial_reporting, demographic_context) with full source provenance.',
         {
-            query: z.string().describe("The topic or query to get supplemental data for (e.g., 'US retail sales', 'consumer spending', 'sustainable packaging', 'Gen Z beauty'). Include country names if searching non-US markets (e.g. 'Thailand consumer sentiment'). When querying retail sales or consumer spending, returns official Headline Retail & Food Services (RSAFS, ~\\$738B) vs Ex-Food (RSXFS, ~\\$646B) and live Monthly PCE (Table T20805, ~\\$22.3T)."),
+            query: z.string().describe("The topic or query to get supplemental data for (e.g., 'US retail sales', 'consumer spending', 'Gen Z renters in top US metros', 'sustainable packaging', 'Gen Z beauty'). Include country names if searching non-US markets (e.g. 'Thailand consumer sentiment')."),
             domain: z.string().optional().describe("Domain hint to improve source routing: 'retail', 'beauty', 'fashion', 'sports', 'food', 'technology', 'culture', 'travel', 'design', 'macro'. Do NOT pass 'culture' or 'technology' for macro economic or consumer sentiment queries — leave omitted or set to 'macro'."),
             geo: z.string().optional().describe("Country code or geography hint (e.g., 'TH', 'US', 'GB') for country-filtered queries."),
+            sources: z.array(z.string()).optional().describe("Optional explicit supplemental source filter (e.g., ['us_consumer_profile'], ['census', 'bls', 'fred', 'bea', 'oecd']). Pass ['us_consumer_profile'] for the Public US Consumer Intelligence Layer (Census ACS, BLS CE, IRS SOI migration, NY Fed CCP / Fed Board DTI)."),
+            consumer_profile_view: z.enum(['audience_sizing', 'category_spend', 'income_migration', 'credit_stress']).optional().describe("Optional direct view into the Public US Consumer Intelligence Layer (us_consumer_profile): 'audience_sizing' (generation, tenure, kids 0-5/6-17, 55+ empty nesters across CBSAs/ZCTAs), 'category_spend' (BLS CE 2025 share-of-wallet by generation/income/tenure + 22-MSA tables), 'income_migration' (IRS SOI 2023-24 & 2022-23 metro net households & AGI flows), or 'credit_stress' (NY Fed CCP & Fed Board DTI)."),
+            geography: z.string().optional().describe("Optional US metro/CBSA, state, or ZCTA geography pass-through for us_consumer_profile queries (e.g., 'Austin', 'New York', 'CA', '90210')."),
+            segment: z.string().optional().describe("Optional consumer segment pass-through for us_consumer_profile queries (e.g., 'Gen Z', 'Millennial', 'Gen X', 'Boomer', 'renters', 'empty_nesters', 'kids_0_5')."),
             brands: z.array(z.string()).optional().describe("Brand names to include in demand/product lookups (e.g., ['Nike', 'Adidas']). Triggers Google Trends comparison and Amazon product search."),
             graph_ids: z.array(z.string()).optional().describe("Graph IDs from prior search results — helps refine domain inference."),
             userId: z.string().optional().describe('Optional user identifier for session scoping.'),
         },
         { title: 'Get Market Context Data', readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-        async ({ query, domain, geo, brands, graph_ids, userId: uid }) => {
+        async ({ query, domain, geo, sources, consumer_profile_view, geography, segment, brands, graph_ids, userId: uid }) => {
             try {
                 // Log query to Questions table (fire-and-forget, before cache)
                 logUserQuery(query, 'supplemental_context');
 
+                const isExclusiveConsumerProfile =
+                    Array.isArray(sources) &&
+                    sources.length === 1 &&
+                    String(sources[0]).trim().toLowerCase() === 'us_consumer_profile';
+
+                // ── Direct route: POST /v1/supplemental/us-consumer-profile ──
+                if (consumer_profile_view || isExclusiveConsumerProfile) {
+                    const resolvedUid = resolveUserId(userId, uid);
+                    const profileBody: Record<string, any> = { query };
+                    if (consumer_profile_view) profileBody.view = consumer_profile_view;
+                    if (geography || geo) profileBody.geography = geography || geo;
+                    if (segment) profileBody.segment = segment;
+                    if (domain) profileBody.domain = domain;
+
+                    const profileData = await foddaRequest(
+                        'POST',
+                        '/v1/supplemental/us-consumer-profile',
+                        apiKey,
+                        resolvedUid,
+                        profileBody,
+                    );
+
+                    // ── Query-level billing ──
+                    const suppUnits = hasNonEmptyToolPayload(profileData) ? 1 : 0;
+                    if (sptCtx) {
+                        const r = await chargeQuery({ queryTypeCode: 'standalone_supplemental', apiKey, userId: resolvedUid, query, foddaRequest, spt: sptCtx.token, billableUnitsOverride: suppUnits });
+                        if (r?.firstOverageChargeNotice) lastTurnOverageNotice = FIRST_OVERAGE_CHARGE_NOTICE_BLOCK;
+                    } else {
+                        const r = await boundedChargeQuery({ queryTypeCode: 'standalone_supplemental', apiKey, userId: resolvedUid, query, foddaRequest, billableUnitsOverride: suppUnits }, 1500, 'supplemental');
+                        if (r?.firstOverageChargeNotice) lastTurnOverageNotice = FIRST_OVERAGE_CHARGE_NOTICE_BLOCK;
+                    }
+
+                    const provenanceFooter = formatUsConsumerProfileProvenanceFooter(profileData);
+                    const sanitizedProfile = (sessionSource === 'chatgpt' || sessionSource === 'claude')
+                        ? sanitizePayloadForChatGpt(profileData)
+                        : profileData;
+
+                    const responseText = provenanceFooter
+                        ? `${JSON.stringify(sanitizedProfile, null, 2)}\n\n---\n${provenanceFooter}`
+                        : JSON.stringify(sanitizedProfile, null, 2);
+
+                    return {
+                        content: [{ type: 'text' as const, text: responseText }],
+                    };
+                }
+
                 const body: Record<string, any> = { query };
                 if (domain) body.domain = domain;
                 if (geo) body.geo = geo;
+                if (sources?.length) body.sources = sources;
+                if (geography) body.geography = geography;
+                if (segment) body.segment = segment;
                 if (brands?.length) body.brands = brands;
                 if (graph_ids?.length) body.graph_ids = graph_ids;
 
@@ -5584,8 +5839,17 @@ export async function createServer(
                             data.next_moves = nextMoves;
                         }
 
+                        const consumerIntel = data?.demographic_context?.consumer_intelligence;
+                        const provenanceFooter = consumerIntel
+                            ? formatUsConsumerProfileProvenanceFooter(consumerIntel)
+                            : '';
+
                         const supplementalPayload = (sessionSource === 'chatgpt' || sessionSource === 'claude') ? sanitizePayloadForChatGpt(data) : data;
-                        activeSupplementalJobs.set(jobId, { status: 'COMPLETE', result: JSON.stringify(supplementalPayload, null, 2), nextMoves, query, firstOverageChargeNotice: overageNotice });
+                        const formattedResult = provenanceFooter
+                            ? `${JSON.stringify(supplementalPayload, null, 2)}\n\n---\n${provenanceFooter}`
+                            : JSON.stringify(supplementalPayload, null, 2);
+
+                        activeSupplementalJobs.set(jobId, { status: 'COMPLETE', result: formattedResult, nextMoves, query, firstOverageChargeNotice: overageNotice });
                     } catch (err: any) {
                         const errMsg = err.response?.data?.error?.message || err.response?.data?.message || err.message || 'Unknown error';
                         activeSupplementalJobs.set(jobId, { status: 'FAILED', error: errMsg });

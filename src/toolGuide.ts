@@ -188,9 +188,9 @@ export const TOOL_GUIDE_DEFINITIONS: Record<string, ToolGuideDefinition> = {
     },
     get_supplemental_context: {
         section: 'Research',
-        what_you_get: 'Live macroeconomic, regulatory, demographic, and trade data from institutional databases (FRED, BEA, BLS, Census).',
-        when_to_use: 'Use to contextualize trends with real-time economic indicators and government statistics.',
-        example_prompt: 'Pull FRED and Census context on consumer discretionary spending.'
+        what_you_get: 'Live macroeconomic, regulatory, demographic, trade, and Public US Consumer Intelligence data (FRED, BEA, BLS CE, Census ACS, IRS SOI migration, NY Fed CCP / Fed Board DTI).',
+        when_to_use: 'Use to contextualize trends with real-time economic indicators, US generation sizing (Gen Z / Millennial / Gen X / Boomer), renter vs. owner splits, family life-stage over-indexing (kids 0-5, 55+ empty nesters), category share-of-wallet, metro income migration, and household credit stress (pass consumer_profile_view or sources=["us_consumer_profile"]).',
+        example_prompt: 'Size Gen Z and Millennial renters in top US metros or pull BLS CE 2025 category spend via us_consumer_profile.'
     },
     list_graphs: {
         section: 'Research',

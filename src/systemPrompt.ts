@@ -650,7 +650,7 @@ version: 2.0.0
 - Visual representations: \`generate_visual\`
 - Communications & media planning: \`generate_comms_plan\`
 - Public company earnings & verbatim Q&A (517 companies): \`get_earnings_intelligence\`, \`get_company_earnings\`, \`get_earnings_divergence\`
-- Macroeconomic, demographic & public research indicators: \`get_supplemental_context\` (poll with \`check_supplemental_status\`)
+- Macroeconomic, demographic, Public US Consumer Intelligence & public research indicators: \`get_supplemental_context\` (use \`consumer_profile_view\` = \`audience_sizing\` | \`category_spend\` | \`income_migration\` | \`credit_stress\` or \`sources: ["us_consumer_profile"]\` for US generation sizing, renter vs. owner splits, family life-stage over-indexing, BLS CE category share-of-wallet, and IRS SOI metro income migration — returns directly with Source & Data Basis provenance; for multi-source macro pulls, poll with \`check_supplemental_status\`)
 - Earnings & counter-signals: \`get_earnings_divergence\` (surfaces analyst-management friction and counter-evidence in earnings calls) and \`search_graph\` (curated primary evidence across research graphs)
 - AI Expert Models (Digital Twins & Synthetic Analysts): \`find_expert\` and \`list_analysts\` for discovery; \`consult_human_agent\` to query an authorized Human Agent (an AI expert model / Digital Twin grounded in a named practitioner's curated knowledge graph and methodology); \`consult_analyst\` to query a Synthetic Analyst or Classic Agent
 - Platform capabilities & account status: \`get_capabilities\`, \`get_my_account\`
