@@ -5,6 +5,15 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.178] - 2026-12-17
+
+### Added & Changed
+- **Consolidated `detailed_ask` Tool (`mode: "market_brief" | "diagnostic" | "audit"`) (`src/toolHandlers.ts`, `src/tools.ts`, `src/toolGuide.ts`, `src/systemPrompt.ts`, `src/index.ts`, `scripts/generate-tools-manifest.mjs`, `tools-manifest.json`, `src/test_detailed_ask.ts`):**
+  - Exposed one consolidated `detailed_ask` MCP tool (only `query` required at top level; Cost Silence enforced) routing `mode: "market_brief"` → `POST /v1/query/multi` and `mode: "diagnostic"` | `"audit"` → `POST /v1/query/critique` via HMAC-signed `foddaRequest` with a `28,000 ms` MCP deadline budget (`max_time_ms: 25000`).
+  - Skipped MCP pre-flight `reserveAskUnits()` and `chargeQuery()` for `detailed_ask` so `Fodda API`'s `asksLedger` is the sole 5 cr Detailed Ask billing authority (zero duplicate billing).
+  - Mapped `unanswered_followups[]` / `recommended_followups[]` into `next_moves.moves[]`, added `detailed_ask: "1.0.0"` to `TOOL_VERSIONS`, added `detailed_ask` to `/copilot`, `/chatgpt`, and `/claude` allowlists, and updated `src/toolGuide.ts`, `src/systemPrompt.ts`, and `tools-manifest.json`.
+  - **Verification:** `npm run build` exited 0 (`wrote tools-manifest.json — 54 tools (25 billable, 29 free) [Cost Silence Guard Passed]`); `npx tsx src/test_detailed_ask.ts` passed (`market_brief` → `/v1/query/multi`, `diagnostic`/`audit` → `/v1/query/critique`, zero duplicate MCP billing, and Cost Silence assertions).
+
 ## [1.46.177] - 2026-12-17
 
 ### Added & Changed

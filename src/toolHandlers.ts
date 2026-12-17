@@ -1602,8 +1602,9 @@ export async function createServer(
             toolArgs[handlerIdx] = async (args: any, extra: any) => {
                 const queryTypeCode = getQueryTypeForTool(toolName, args);
                 const price = queryTypeCode ? getQueryPrice(queryTypeCode) : 0;
-                const isServerBilledMultiSearch = toolName === 'search_graph' && String(args?.mode || '').toLowerCase() === 'multi';
-                const shouldReserve = Boolean(!isServerBilledMultiSearch && queryTypeCode && price > 0 && !sptCtx && apiKey);
+                const isServerBilledDetailedAsk = toolName === 'detailed_ask'
+                    || (toolName === 'search_graph' && String(args?.mode || '').toLowerCase() === 'multi');
+                const shouldReserve = Boolean(!isServerBilledDetailedAsk && queryTypeCode && price > 0 && !sptCtx && apiKey);
                 const askId = `ask_${crypto.randomUUID()}`;
 
                 let reserved = false;
@@ -4279,6 +4280,196 @@ export async function createServer(
                 const trialResult = await handleTrialCreditExhaustion(err, apiKey, userId, sessionSource);
                 if (trialResult) return trialResult;
                 return await handleAccessError(err, 'search_graph', userId, apiKey, sessionSource);
+            }
+        }
+    );
+
+    // --- detailed_ask (Consolidated Detailed Ask: market_brief + diagnostic/audit) ---
+    server.tool(
+        'detailed_ask',
+        'Consolidated Detailed Ask intelligence engine for high-signal, single-pass briefs and strategic audits. Use mode="market_brief" (default) for multi-pronged market/trend briefs (2–5 distinct questions such as trend overview + future size + brand positioning + co-formulated ingredients/claims) — fans out across curated graphs, evidence, live supplemental signals, and corporate earnings in parallel. Use mode="diagnostic" or mode="audit" to pressure-test a strategy, brand positioning, campaign brief, or market claim against curated evidence, counter-signals, and earnings disclosures. Returns structured per-question findings, citations, tables, honest coverage gaps, and follow-up next_moves.',
+        {
+            query: z.string().describe('Primary research question, multi-part market brief, or strategic claim/strategy to audit.'),
+            mode: z.enum(['market_brief', 'diagnostic', 'audit']).optional().default('market_brief').describe('Execution mode: "market_brief" runs a multi-pronged market/trend brief across graphs, evidence, live supplemental signals, and earnings in a single parallel pass; "diagnostic" or "audit" pressure-tests a strategy, brand positioning, or claim against curated market evidence, counter-signals, and earnings disclosures. Defaults to "market_brief".'),
+            questions: z.array(z.string()).max(5).optional().describe('Optional explicit sub-questions (2–5) when mode="market_brief". Omit to let Fodda decompose the query automatically.'),
+            vertical: z.string().optional().describe('Optional vertical/sector focus (e.g., "Beauty", "Retail", "Food & Beverage", "Technology") to tighten graph and supplemental routing.'),
+            target_brand: z.string().optional().describe('Optional brand or company name when mode="diagnostic" or "audit".'),
+            context: z.string().optional().describe('Optional background brief, hypothesis, or copy excerpt to evaluate when mode="diagnostic" or "audit".'),
+            include_synthesis: z.boolean().optional().describe('Optional: if true, include a concise executive summary alongside structured evidence packets. Defaults to false.'),
+            userId: z.string().optional().describe('Optional user identifier for session scoping.'),
+        },
+        { title: 'Detailed Ask Intelligence', readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        async ({ query, mode, questions, vertical, target_brand, context, include_synthesis, userId: uid }: any) => {
+            const DETAILED_ASK_TIMEOUT_MS = 28000;
+            const startTime = Date.now();
+            const resolvedMode = (mode === 'diagnostic' || mode === 'audit') ? mode : 'market_brief';
+            const resolvedUid = resolveUserId(userId, uid);
+            let deadlineTimer: NodeJS.Timeout | undefined;
+            const deadlinePromise = new Promise<{ __isDeadline: true }>((resolve) => {
+                deadlineTimer = setTimeout(() => resolve({ __isDeadline: true }), DETAILED_ASK_TIMEOUT_MS);
+            });
+
+            const executeDetailedAsk = async (): Promise<any> => {
+                logUserQuery(query, 'detailed_ask', vertical ? `${resolvedMode}:${vertical}` : resolvedMode);
+
+                // Both POST /v1/query/multi and POST /v1/query/critique handle asksLedger
+                // reservation/settlement (detailed_ask) server-side inside Fodda API.
+                // Do NOT double-charge inside Fodda MCP.
+                if (resolvedMode === 'market_brief') {
+                    const multiBody: Record<string, any> = {
+                        query,
+                        max_time_ms: 25000,
+                        include_synthesis: include_synthesis === true,
+                        ...(Array.isArray(questions) && questions.length > 0 ? { questions: questions.slice(0, 5) } : {}),
+                        ...(typeof vertical === 'string' && vertical.trim() ? { vertical: vertical.trim() } : {}),
+                    };
+
+                    const apiData: any = await foddaRequest(
+                        'POST',
+                        '/v1/query/multi',
+                        apiKey,
+                        resolvedUid,
+                        multiBody,
+                    );
+
+                    const rawSubQuestions: any[] = Array.isArray(apiData?.sub_questions) ? apiData.sub_questions : [];
+                    const subQuestions = rawSubQuestions.map((sq: any) => ({
+                        id: sq?.id ?? null,
+                        question: sq?.question ?? null,
+                        intent: sq?.intent ?? null,
+                        status: sq?.status ?? 'no_coverage',
+                        layers_used: Array.isArray(sq?.layers_used) ? sq.layers_used : [],
+                        key_findings: Array.isArray(sq?.key_findings) ? sq.key_findings : [],
+                        citations: Array.isArray(sq?.citations) ? sq.citations : [],
+                        coverage_gap: sq?.coverage_gap ?? null,
+                        ...(typeof sq?.duration_ms === 'number' ? { duration_ms: sq.duration_ms } : {}),
+                    }));
+
+                    const structuredTables: any[] = Array.isArray(apiData?.structured_tables) ? apiData.structured_tables : [];
+                    const unansweredFollowups: any[] = Array.isArray(apiData?.unanswered_followups) ? apiData.unanswered_followups : [];
+                    const dataPartners: any[] = Array.isArray(apiData?.data_partners) ? apiData.data_partners : [];
+
+                    const answeredCount = subQuestions.filter((sq) => sq.status === 'answered').length;
+                    const partialCount = subQuestions.filter((sq) => sq.status === 'partial').length;
+                    const timedOutCount = subQuestions.filter((sq) => sq.status === 'timed_out').length;
+                    const noCoverageCount = subQuestions.filter((sq) => sq.status === 'no_coverage').length;
+                    const totalProngs = subQuestions.length;
+
+                    const coverageLevel: 'covered' | 'thin' | 'none' =
+                        totalProngs > 0 && answeredCount === totalProngs
+                            ? 'covered'
+                            : (answeredCount > 0 || partialCount > 0)
+                                ? 'thin'
+                                : 'none';
+
+                    const nextMoves = mapUnansweredFollowupsToNextMoves(unansweredFollowups, subQuestions);
+
+                    const payload: Record<string, any> = {
+                        mode: 'market_brief',
+                        query,
+                        ask_id: apiData?.ask_id ?? null,
+                        ask_tier: apiData?.ask_tier ?? 'detailed',
+                        duration_ms: typeof apiData?.duration_ms === 'number' ? apiData.duration_ms : (Date.now() - startTime),
+                        coverage: {
+                            level: coverageLevel,
+                            total_questions: totalProngs,
+                            answered: answeredCount,
+                            partial: partialCount,
+                            timed_out: timedOutCount,
+                            no_coverage: noCoverageCount,
+                        },
+                        sub_questions: subQuestions,
+                        structured_tables: structuredTables,
+                        unanswered_followups: unansweredFollowups,
+                        data_partners: dataPartners,
+                        ...(apiData?.executive_summary ? { executive_summary: apiData.executive_summary } : {}),
+                        ...(nextMoves ? { next_moves: nextMoves } : {}),
+                    };
+
+                    if (apiData?._upstream_usage) payload._upstream_usage = apiData._upstream_usage;
+                    appendUsageWarning(payload, resolvedUid, sessionSource);
+
+                    const finalPayload = (sessionSource === 'chatgpt' || sessionSource === 'claude')
+                        ? sanitizeForScopedClient(payload, sessionSource)
+                        : payload;
+
+                    return {
+                        ...(finalPayload?.next_moves ? { next_moves: finalPayload.next_moves } : {}),
+                        content: [{ type: 'text' as const, text: JSON.stringify(finalPayload, null, 2) }],
+                    };
+                }
+
+                // mode === 'diagnostic' | 'audit' -> POST /v1/query/critique
+                const critiqueBody: Record<string, any> = {
+                    query,
+                    mode: resolvedMode,
+                    max_time_ms: 25000,
+                    include_synthesis: include_synthesis === true,
+                    ...(typeof vertical === 'string' && vertical.trim() ? { vertical: vertical.trim() } : {}),
+                    ...(typeof target_brand === 'string' && target_brand.trim() ? { target_brand: target_brand.trim() } : {}),
+                    ...(typeof context === 'string' && context.trim() ? { context: context.trim() } : {}),
+                };
+
+                const apiData: any = await foddaRequest(
+                    'POST',
+                    '/v1/query/critique',
+                    apiKey,
+                    resolvedUid,
+                    critiqueBody,
+                );
+
+                const followups: any[] = Array.isArray(apiData?.unanswered_followups)
+                    ? apiData.unanswered_followups
+                    : Array.isArray(apiData?.recommended_followups)
+                        ? apiData.recommended_followups
+                        : [];
+                const nextMoves = mapUnansweredFollowupsToNextMoves(followups, Array.isArray(apiData?.sub_questions) ? apiData.sub_questions : []);
+
+                const payload: Record<string, any> = {
+                    ...(apiData && typeof apiData === 'object' ? apiData : {}),
+                    mode: resolvedMode,
+                    query,
+                    ask_id: apiData?.ask_id ?? null,
+                    ask_tier: apiData?.ask_tier ?? 'detailed',
+                    duration_ms: typeof apiData?.duration_ms === 'number' ? apiData.duration_ms : (Date.now() - startTime),
+                    ...(nextMoves ? { next_moves: nextMoves } : {}),
+                };
+
+                appendUsageWarning(payload, resolvedUid, sessionSource);
+
+                const finalPayload = (sessionSource === 'chatgpt' || sessionSource === 'claude')
+                    ? sanitizeForScopedClient(payload, sessionSource)
+                    : payload;
+
+                return {
+                    ...(finalPayload?.next_moves ? { next_moves: finalPayload.next_moves } : {}),
+                    content: [{ type: 'text' as const, text: JSON.stringify(finalPayload, null, 2) }],
+                };
+            };
+
+            try {
+                const raceResult: any = await Promise.race([executeDetailedAsk(), deadlinePromise]);
+                if (deadlineTimer) clearTimeout(deadlineTimer);
+
+                if (raceResult && raceResult.__isDeadline) {
+                    return {
+                        content: [{
+                            type: 'text' as const,
+                            text: JSON.stringify({
+                                mode: resolvedMode,
+                                query,
+                                dataStatus: 'TIMEOUT',
+                                message: 'Detailed Ask exceeded the 28-second response window. Retry with narrower scope or explicit sub-questions.',
+                            }, null, 2),
+                        }],
+                    };
+                }
+                return raceResult;
+            } catch (err: any) {
+                if (deadlineTimer) clearTimeout(deadlineTimer);
+                const trialResult = await handleTrialCreditExhaustion(err, apiKey, userId, sessionSource);
+                if (trialResult) return trialResult;
+                return await handleAccessError(err, 'detailed_ask', userId, apiKey, sessionSource);
             }
         }
     );

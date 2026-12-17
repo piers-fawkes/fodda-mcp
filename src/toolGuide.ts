@@ -54,6 +54,7 @@ export const TOOL_HUMAN_LABELS: Record<string, string> = {
     get_domain_intelligence: "Fodda's domain intelligence",
     get_report_intelligence: "Fodda's corporate report intelligence",
     get_intelligence_dossier: "Fodda's intelligence dossier",
+    detailed_ask: "Fodda's multi-pronged market brief & strategic diagnostic engine",
     search_statistics: "Fodda's market statistics",
     get_evidence: "Fodda's primary evidence & case studies",
     get_node: "Fodda's trend profile details",
@@ -191,6 +192,12 @@ export const TOOL_GUIDE_DEFINITIONS: Record<string, ToolGuideDefinition> = {
         what_you_get: 'Live macroeconomic, regulatory, demographic, trade, and Public US Consumer Intelligence data (FRED, BEA, BLS CE, Census ACS, IRS SOI migration, NY Fed CCP / Fed Board DTI).',
         when_to_use: 'Use to contextualize trends with real-time economic indicators, US generation sizing (Gen Z / Millennial / Gen X / Boomer), renter vs. owner splits, family life-stage over-indexing (kids 0-5, 55+ empty nesters), category share-of-wallet, metro income migration, and household credit stress (pass consumer_profile_view or sources=["us_consumer_profile"]).',
         example_prompt: 'Size Gen Z and Millennial renters in top US metros or pull BLS CE 2025 category spend via us_consumer_profile.'
+    },
+    detailed_ask: {
+        section: 'Research',
+        what_you_get: 'Single-pass multi-pronged market briefs (mode="market_brief") or strategic/brand diagnostics and audits (mode="diagnostic" | "audit") across graphs, evidence, live supplemental signals, and corporate earnings.',
+        when_to_use: 'Use mode="market_brief" when answering 2–5 distinct market/trend questions in one prompt; use mode="diagnostic" or "audit" to pressure-test a strategy, brand positioning, or market claim.',
+        example_prompt: 'Run a detailed_ask market_brief on PDRN in skincare covering trend overview, velocity, brand positioning, and co-formulated ingredients.'
     },
     list_graphs: {
         section: 'Research',

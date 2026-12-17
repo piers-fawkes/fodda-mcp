@@ -1,8 +1,8 @@
 {
   "generated_from": "Fodda MCP src/toolHandlers.ts",
   "note": "Source of truth for callable MCP tools. Public pricing is hosted at https://fodda.ai/pricing.",
-  "count": 53,
-  "billable": 24,
+  "count": 54,
+  "billable": 25,
   "tools": [
     {
       "name": "begin_expert_onboarding",
@@ -142,6 +142,19 @@
         "claude"
       ],
       "description": "Use when commissioning an autonomous multi-pass research report synthesizing cross-graph trends, corporate disclosures, and expert perspectives into a comprehensive executive narrative (e.g., 'Generate a comprehensive research briefing on the circular fashion economy', 'Deep dive into retail media network adoption'). Runs asynchronously; execution returns a job_id that must be polled to completion using check_research_status. Sibling routing: Use search_graph for fast, single-turn trend lookups; use get_intelligence_dossier for immediate synchronous multi-source dossier assembly; use deep_research_topic when you need an autonomous, multi-step deep dive. Returns job confirmation, estimated processing time, and job_id for status tracking."
+    },
+    {
+      "name": "detailed_ask",
+      "kind": "tool",
+      "bills_as": "detailed_ask",
+      "category": "Research",
+      "profiles": [
+        "mcp",
+        "copilot",
+        "chatgpt",
+        "claude"
+      ],
+      "description": "Consolidated Detailed Ask intelligence engine for high-signal, single-pass briefs and strategic audits. Use mode=\"market_brief\" (default) for multi-pronged market/trend briefs (2–5 distinct questions such as trend overview + future size + brand positioning + co-formulated ingredients/claims) — fans out across curated graphs, evidence, live supplemental signals, and corporate earnings in parallel. Use mode=\"diagnostic\" or mode=\"audit\" to pressure-test a strategy, brand positioning, campaign brief, or market claim against curated evidence, counter-signals, and earnings disclosures. Returns structured per-question findings, citations, tables, honest coverage gaps, and follow-up next_moves."
     },
     {
       "name": "discover_adjacent_trends",

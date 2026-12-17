@@ -18,6 +18,7 @@ const BILLS_AS = {
   brand_tracker: 'brand_intelligence',
   deep_research_topic: 'deep_research_light/heavy',
   search_graph: 'topic_research',
+  detailed_ask: 'detailed_ask',
   brainstorm_topic: 'brainstorm',
   read_url: 'url_as_prompt',
   discover_adjacent_trends: 'adjacent_trends',
@@ -47,7 +48,7 @@ const BILLS_AS = {
 };
 
 const CATEGORY = {
-  brand_tracker: 'Brand', deep_research_topic: 'Research',
+  brand_tracker: 'Brand', deep_research_topic: 'Research', detailed_ask: 'Research',
   search_graph: 'Search', search_insights: 'Search', search_statistics: 'Search',
   get_evidence: 'Graph', get_node: 'Graph', get_neighbors: 'Graph', get_label_values: 'Graph',
   get_supplemental_context: 'Supplemental',

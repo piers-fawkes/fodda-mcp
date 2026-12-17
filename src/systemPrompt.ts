@@ -646,6 +646,7 @@ version: 2.0.0
 - Brand health, trend footprint & competitive landscape: \`brand_tracker\`
 - Quantitative metrics & market sizes: \`search_statistics\`
 - Expert quotes & qualitative frameworks: \`search_insights\`
+- Multi-pronged market briefs & strategic diagnostics/audits: \`detailed_ask\` (\`mode="market_brief"\` for 2–5 parallel market/trend questions; \`mode="diagnostic"\` or \`"audit"\` to pressure-test a strategy, brand positioning, or claim)
 - Multi-graph deep research reports: \`deep_research_topic\` (poll with \`check_research_status\`)
 - Visual representations: \`generate_visual\`
 - Communications & media planning: \`generate_comms_plan\`

@@ -17,6 +17,7 @@ export const MCP_SERVER_VERSION: string = pkg.version;
 export const TOOL_VERSIONS = {
     list_graphs: "1.4.0",
     search_graph: "1.6.0",
+    detailed_ask: "1.0.0",
     get_neighbors: "1.2.0",
     get_evidence: "1.2.0",
     get_node: "1.0.0",

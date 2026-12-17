@@ -356,6 +356,7 @@ export const OFFERING_SCOPED_TOOLS: Record<string, string[]> = {
     'copilot': [
         'get_capabilities',
         'search_graph',
+        'detailed_ask',
         'search_statistics',
         'search_insights',
         'get_validated_trends',
@@ -386,6 +387,7 @@ export const OFFERING_SCOPED_TOOLS: Record<string, string[]> = {
         'get_capabilities',
         'get_intelligence_dossier',
         'search_graph',
+        'detailed_ask',
         'search_statistics',
         'search_insights',
         'get_validated_trends',
@@ -414,6 +416,7 @@ export const OFFERING_SCOPED_TOOLS: Record<string, string[]> = {
         'get_capabilities',
         'get_intelligence_dossier',
         'search_graph',
+        'detailed_ask',
         'search_statistics',
         'search_insights',
         'get_validated_trends',
