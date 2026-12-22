@@ -5,6 +5,16 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.180] - 2026-12-21
+
+### Fixed
+- **P0 `get_capabilities` Live `/v1/capabilities` Payload Acceptance & `platform_scale` Refresh (`src/toolHandlers.ts`, `src/test_capabilities_guidance.ts`):**
+  - Fixed the acceptance guard in `get_capabilities` (`src/toolHandlers.ts`) which previously required `Array.isArray(data.capabilities)` — a field not returned by live `GET /v1/capabilities` — causing every live call to silently fall back to stale `STATIC_CAPABILITIES_FALLBACK` counts (`supplemental_sources: 8`, `active_human_agents: 4`, `classic_agents: 27`). Guard now accepts live responses when `Array.isArray(data.workflows) || Array.isArray(data.capabilities) || Boolean(data.platform_scale)`.
+  - Updated `localRecon` (`get_capabilities({ topic })` offline fallback) to prefer `cachedCapabilitiesData?.platform_scale` before falling back to `STATIC_CAPABILITIES_FALLBACK.platform_scale`.
+  - Refreshed `STATIC_CAPABILITIES_FALLBACK.platform_scale` (`supplemental_sources: 137`, `specialists.total: 4312`, `active_human_agents: 28`, `on_request_human_agents: 4150`, `synthetic_domain_analysts: 30`, `c_suite_agents: 3`, `classic_agents: 101`) and `pricing_rule` (Asks framing, zero dollar signs).
+  - Updated `src/test_capabilities_guidance.ts` to test the real live `/v1/capabilities` shape (no `data.capabilities` field) and assert live `platform_scale` preservation.
+  - **Verification:** `npm run build` exited 0 (`wrote tools-manifest.json — 54 tools (25 billable, 29 free) [Cost Silence Guard Passed]`); `npx tsx src/test_capabilities_guidance.ts` and `npx tsx src/test_help_and_tool_guide.ts` both passed.
+
 ## [1.46.179] - 2026-12-21
 
 ### Changed

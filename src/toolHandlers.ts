@@ -2054,19 +2054,19 @@ export async function createServer(
 
     const STATIC_CAPABILITIES_FALLBACK = {
         pricing_url: "https://www.fodda.ai/pricing",
-        pricing_rule: "Fodda is billed per API call. See https://www.fodda.ai/pricing for rates.",
+        pricing_rule: "Fodda is billed in Asks. See https://www.fodda.ai/pricing for plans and rates.",
         scope_rule: "Unqualified questions about offerings, features, capabilities, products, services, or tools refer to these platform capabilities. Analyst-specific offerings apply ONLY when an analyst is explicitly named in the question.",
         platform_scale: {
             knowledge_graphs: getLiveGraphCount(),
-            supplemental_sources: 8,
+            supplemental_sources: 137,
             specialists: {
-                total: 4150,
+                total: 4312,
                 breakdown: {
-                    active_human_agents: 4,
-                    on_request_human_agents: 4000,
-                    synthetic_domain_analysts: 100,
-                    c_suite_agents: 30,
-                    classic_agents: 27
+                    active_human_agents: 28,
+                    on_request_human_agents: 4150,
+                    synthetic_domain_analysts: 30,
+                    c_suite_agents: 3,
+                    classic_agents: 101
                 },
                 classification_guidance: "Both 'active_human_agents' and 'on_request_human_agents' represent real living practitioners and domain leaders (NOT synthetic personas). Active Human Agents are verified living experts consultable via consult_human_agent. On-Request Human Agents are living practitioners indexed across 4,000+ topics whose advisory introductions or bookings can be requested via request_expert_intro. 'synthetic_domain_analysts' are AI personas grounded in domain graphs. 'c_suite_agents' represent corporate executive strategy roles. 'classic_agents' represent historical thinkers. Host models must NEVER describe synthetic personas as living human experts, nor mislabel On-Request prospective Human Agents as synthetic."
             }
@@ -2535,8 +2535,8 @@ export async function createServer(
                 const localRecon = {
                     ok: true,
                     pricing_url: "https://www.fodda.ai/pricing",
-                    pricing_rule: "Fodda is billed per API call. See https://www.fodda.ai/pricing for rates.",
-                    platform_scale: STATIC_CAPABILITIES_FALLBACK.platform_scale,
+                    pricing_rule: "Fodda is billed in Asks. See https://www.fodda.ai/pricing for plans and rates.",
+                    platform_scale: cachedCapabilitiesData?.platform_scale || STATIC_CAPABILITIES_FALLBACK.platform_scale,
                     topic_reconnaissance: {
                         query: cleanTopic,
                         recommended_workflow: {
@@ -2589,7 +2589,7 @@ export async function createServer(
 
             try {
                 const data = await foddaRequest('GET', '/v1/capabilities', apiKey, targetUserId);
-                if (data && data.ok !== false && Array.isArray(data.capabilities)) {
+                if (data && data.ok !== false && (Array.isArray(data.workflows) || Array.isArray(data.capabilities) || Boolean(data.platform_scale))) {
                     cachedCapabilitiesData = data;
                     lastCapabilitiesFetchTime = now;
                     return {
