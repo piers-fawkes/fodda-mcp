@@ -19,6 +19,7 @@ import { checkFounderCaller, FOUNDER_ONLY_TOOLS } from './founderAuth.js';
 // reactively via errorHandling.ts (TRIAL_EXHAUSTED). Only the type is still used.
 import type { TrialInteractionType } from './trialTracker.js';
 import { registerA2ARoute } from './a2aHandler.js';
+import { mountX402Host } from './x402Mcp.js';
 import { registerAgentFactsRoute } from './agentFacts.js';
 import { getTelemetryStats, recordFeedbackEntry } from './telemetry.js';
 import { getStoredOAuthToken, storeOAuthToken, getStoredSession, storeSession, sessionKeyMatches } from './sessionStore.js';
@@ -97,6 +98,9 @@ app.use((req, res, next) => {
     if (req.method === 'OPTIONS') return res.status(204).end();
     next();
 });
+
+// Pay-per-call host for agents with a wallet. Off unless X402_HOST is set.
+const x402Router = mountX402Host(app);
 
 // Helper to verify incoming HMAC signature from internal services
 export function isIncomingHmacValid(req: express.Request): boolean {
@@ -1678,6 +1682,7 @@ app.get('/health', (_req, res) => res.json({ status: 'ok', version: MCP_SERVER_V
 // ---------------------------------------------------------------------------
 
 registerA2ARoute(app, foddaRequest, waverunnerRequest);
+registerA2ARoute(x402Router, foddaRequest, waverunnerRequest, { payments: true });
 
 // AgentFacts (NANDA) identity document — projection of the A2A card + version
 registerAgentFactsRoute(app, getServiceUrl);

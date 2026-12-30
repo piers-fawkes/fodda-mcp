@@ -60,18 +60,25 @@ export interface A2APart {
 }
 
 export interface A2AMessage {
+    kind?: 'message' | undefined;
+    messageId?: string | undefined;
     role: 'user' | 'agent';
     parts: A2APart[];
+    /** Set on follow-ups, e.g. submitting an x402 payment for an earlier task. */
+    taskId?: string | undefined;
+    metadata?: Record<string, any> | undefined;
 }
 
 export interface A2ATask {
+    kind?: 'task' | undefined;
     id: string;
     contextId: string;
     status: {
-        state: 'submitted' | 'working' | 'input-required' | 'completed' | 'failed' | 'canceled';
+        state: 'submitted' | 'working' | 'input-required' | 'auth-required' | 'completed' | 'failed' | 'canceled';
         message?: A2AMessage | undefined;
     };
     artifacts?: Array<{
+        artifactId?: string | undefined;
         name?: string | undefined;
         description?: string | undefined;
         parts: A2APart[];
@@ -83,6 +90,8 @@ export interface A2ATaskRecord {
     createdAt: number;
     updatedAt: number;
     ownerKeyHash?: string | undefined;
+    /** The original request, kept so a task awaiting x402 payment can run once paid. */
+    pendingQuery?: string | undefined;
     expiresAt?: Date | any;
 }
 
@@ -343,7 +352,8 @@ export async function deleteResearchJob(jobId: string): Promise<void> {
  */
 export async function saveA2ATask(
     task: A2ATask,
-    ownerKeyHash?: string
+    ownerKeyHash?: string,
+    pendingQuery?: string
 ): Promise<A2ATaskRecord> {
     const now = Date.now();
     const taskId = task.id;
@@ -354,6 +364,7 @@ export async function saveA2ATask(
         createdAt: existing?.createdAt || now,
         updatedAt: now,
         ownerKeyHash: ownerKeyHash || existing?.ownerKeyHash,
+        pendingQuery: pendingQuery || existing?.pendingQuery,
         expiresAt: new Date(now + JOB_TTL_MS),
     };
 
@@ -407,6 +418,7 @@ export async function getA2ATask(
                             createdAt: data.createdAt || now,
                             updatedAt: data.updatedAt || now,
                             ownerKeyHash: data.ownerKeyHash,
+                            pendingQuery: data.pendingQuery,
                             expiresAt: data.expiresAt?.toDate ? data.expiresAt.toDate() : data.expiresAt,
                         };
                         l1A2ATasks.set(taskId, { record, cachedAt: now });

@@ -15,7 +15,7 @@
  */
 
 import crypto from 'crypto';
-import type { Express, Request, Response } from 'express';
+import type { IRouter, Request, Response } from 'express';
 import { MCP_SERVER_VERSION } from './tools.js';
 import type { FoddaRequestFn, WaverunnerRequestFn } from './types.js';
 import { runDeepResearch } from './deepResearch.js';
@@ -28,6 +28,23 @@ import {
     type A2APart,
     type A2AMessage,
 } from './jobStore.js';
+import { rateLimitHit } from './keyValidation.js';
+import {
+    callerIp,
+    x402Host,
+    createX402Session,
+    UNKEYED_RATE_LIMIT_PER_MINUTE,
+    X402NotSellableError,
+    X402PaymentRequiredError,
+    type X402PaymentRequired,
+    type X402Receipt,
+} from './x402Relay.js';
+
+/** Both published ids of the A2A x402 extension: core x402 spec uses v0.1, a2a-x402 repo is at v0.2. */
+const X402_A2A_EXTENSIONS = [
+    'https://github.com/google-a2a/a2a-x402/v0.1',
+    'https://github.com/google-agentic-commerce/a2a-x402/blob/main/spec/v0.2',
+];
 
 // ---------------------------------------------------------------------------
 // A2A Agent Card — the discovery document agents/registries fetch to learn
@@ -51,11 +68,10 @@ export const AGENT_CARD = {
     refundPolicyUrl: 'https://www.fodda.ai/terms',
     supportContact: 'support@fodda.ai',
     iconUrl: 'https://ucarecdn.com/6e7893d7-6b14-426b-83bc-574a3f72d6bc/foddafavicon.png',
-    capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
-    payments: {
-        acceptedMethods: ['x402', 'stripe-spt', 'ap2_mandate'],
-        recipientAddress: '0xF61c2D34e84C77e0e97eba47dB4A1db32fF225A1',
-        network: 'base',
+    capabilities: {
+        streaming: false,
+        pushNotifications: false,
+        stateTransitionHistory: false,
     },
     policies: {
         termsUrl: 'https://www.fodda.ai/terms',
@@ -96,7 +112,7 @@ export const AGENT_CARD = {
             description: 'Full multi-source autonomous research: expert-curated knowledge graphs, '
                 + 'earnings-call intelligence, and institutional data, synthesized into a cited '
                 + 'editorial report. Returned as an async task — poll tasks/get for the result. '
-                + 'API key required; SPT support coming.',
+                + 'API key and plan required.',
             tags: ['research', 'report', 'analysis'],
             examples: ['comprehensive report on Gen Z luxury', 'detailed analysis of the resale market'],
         },
@@ -197,10 +213,10 @@ function classifyIntent(text: string): ToolRoute {
 
     // Per-ticker earnings triggers: SWOT, sentiment, guidance, "[ticker] earnings", compare tickers
     // Must be BEFORE the generic earnings trigger to catch specific per-company queries.
-    const tickerMatch = lower.match(/(?:earnings|swot|sentiment|guidance|q\&?a)\s+(?:for\s+)?([A-Z]{1,5})\b/i)
-        || lower.match(/\b([A-Z]{1,5})(?:'s)?\s+(?:earnings|swot|sentiment|guidance|q\&?a)\b/i);
+    const tickerMatch = text.match(/(?:[Ee]arnings|SWOT|[Ss]wot|[Ss]entiment|[Gg]uidance|Q&?A|[Qq]&?a)\s+(?:for\s+)?([A-Z]{1,5})\b(?!&)/)
+        || text.match(/\b([A-Z]{1,5})(?:'s)?\s+(?:[Ee]arnings|SWOT|[Ss]wot|[Ss]entiment|[Gg]uidance|Q&?A|[Qq]&?a)\b/);
     if (tickerMatch && tickerMatch[1]) {
-        return { tool: 'company_earnings', params: { ticker: tickerMatch[1].toUpperCase(), query: text } };
+        return { tool: 'company_earnings', params: { ticker: tickerMatch[1], query: text } };
     }
     if (lower.includes('swot') || lower.includes('ceo sentiment') || lower.includes('analyst sentiment') ||
         lower.match(/(?:raised|cut|withdrawn)\s+guidance/) || lower.includes('guidance changes') ||
@@ -224,6 +240,41 @@ function classifyIntent(text: string): ToolRoute {
 
 // FoddaRequestFn imported from ./types.js above
 
+function formatTrendResults(query: string, result: any): string {
+    const trends: any[] = Array.isArray(result?.trends) ? result.trends : [];
+    if (trends.length === 0) {
+        return `No trends found for: "${query}". Fodda's knowledge graphs may not have coverage on this specific topic.`;
+    }
+    const lines: string[] = [
+        `## Fodda Trend Intelligence: ${query}\n`,
+        `_${trends.length} trends found across Fodda's expert-curated knowledge graphs._\n`,
+    ];
+    for (const t of trends.slice(0, 8)) {
+        const score = t.signal_score ? ` (signal: ${t.signal_score})` : '';
+        lines.push(`### ${t.name}${score}${t.lifecycle ? ` · ${t.lifecycle}` : ''}`);
+        if (t.description) lines.push(String(t.description).substring(0, 300));
+        const cases: any[] = Array.isArray(t.evidence?.case_studies) ? t.evidence.case_studies : [];
+        if (cases.length > 0) lines.push('');
+        for (const c of cases.slice(0, 3)) {
+            lines.push(`- ${String(c.title || c.snippet || '').substring(0, 150)}${c.source_url ? ` ([source](${c.source_url}))` : ''}`);
+        }
+        lines.push(t.graph_name ? `_${t.graph_name}_\n` : '');
+    }
+    return lines.join('\n');
+}
+
+async function scanEarnings(apiKey: string, userId: string, foddaRequest: FoddaRequestFn): Promise<{ text: string; data?: any }> {
+    const result = await foddaRequest('GET', '/v1/earnings/divergence', apiKey, userId);
+    const themes: any[] = Array.isArray(result?.data?.themes) ? result.data.themes : [];
+    if (themes.length === 0) return { text: result?.data?.message || 'No cross-company deflection themes in the current window.', data: result };
+    const lines = ['## Where management deflected on earnings calls\n'];
+    for (const t of themes.slice(0, 8)) {
+        const companies = Array.isArray(t.companies) ? t.companies.slice(0, 6).join(', ') : '';
+        lines.push(`- **${t.theme_label || t.question_theme}**${companies ? `: ${companies}` : ''}`);
+    }
+    return { text: lines.join('\n'), data: result };
+}
+
 async function executeQuery(
     route: ToolRoute,
     apiKey: string,
@@ -232,48 +283,16 @@ async function executeQuery(
 ): Promise<{ text: string; data?: any; asyncDeepResearch?: any }> {
     switch (route.tool) {
         case 'search_graph': {
-            // Search ALL graphs (no graphId = all-graph parallel search)
-            const body = {
+            const result = await foddaRequest('POST', '/v1/search/domain', apiKey, userId, {
                 query: route.params.query,
                 limit: 10,
-                use_semantic: true,
                 include_evidence: true,
-            };
-            const result = await foddaRequest('POST', '/v1/graphs/search', apiKey, userId, body);
-            const rows = result?.rows || [];
-            if (rows.length === 0) {
-                return { text: `No trends found for: "${route.params.query}". Fodda's knowledge graphs may not have coverage on this specific topic.`, data: result };
-            }
-
-            // Build a concise markdown summary
-            const lines: string[] = [];
-            lines.push(`## Fodda Trend Intelligence: ${route.params.query}\n`);
-            lines.push(`_${rows.length} trends found across Fodda's expert-curated knowledge graphs._\n`);
-
-            for (const row of rows.slice(0, 8)) {
-                const score = row.signal_score ? ` (signal: ${row.signal_score})` : '';
-                const lifecycle = row.trendLifecycle ? ` · ${row.trendLifecycle}` : '';
-                const graph = row.graphName ? ` — _${row.graphName}_` : '';
-                lines.push(`### ${row.title || row.trendName}${score}${lifecycle}`);
-                if (row.summary || row.description) {
-                    lines.push((row.summary || row.description).substring(0, 300));
-                }
-                if (row.evidence && row.evidence.length > 0) {
-                    lines.push('');
-                    for (const ev of row.evidence.slice(0, 3)) {
-                        const link = ev.sourceUrl ? ` — [source](${ev.sourceUrl})` : '';
-                        lines.push(`- ${(ev.title || ev.snippet || '').substring(0, 150)}${link}`);
-                    }
-                }
-                lines.push(`${graph}\n`);
-            }
-
-            return { text: lines.join('\n'), data: result };
+            });
+            return { text: formatTrendResults(route.params.query, result), data: result };
         }
 
         case 'brand_tracker': {
-            const body = { brand_name: route.params.brand_name };
-            const result = await foddaRequest('POST', '/v1/brands/intelligence', apiKey, userId, body);
+            const result = await foddaRequest('POST', '/v1/brand-intelligence', apiKey, userId, { brand: route.params.brand_name });
 
             const lines: string[] = [];
             lines.push(`## Brand Intelligence: ${route.params.brand_name}\n`);
@@ -282,14 +301,14 @@ async function executeQuery(
                 lines.push(`_Appears in ${result.trend_footprint.length} trends across ${result.cross_graph_presence?.length || 0} knowledge graphs._\n`);
                 for (const t of (result.trend_footprint || []).slice(0, 6)) {
                     const score = t.signal_score ? ` (signal: ${t.signal_score})` : '';
-                    lines.push(`- **${t.trend_name}**${score} · ${t.lifecycle || 'unknown'} — ${t.graph_name || ''}`);
+                    lines.push(`- **${t.trendName || t.trend_name}**${score} · ${t.trendLifecycle || t.lifecycle || 'unknown'} — ${t.graphName || t.graph_name || ''}`);
                 }
             }
 
             if (result?.competitive_context?.co_occurring?.length > 0) {
                 lines.push(`\n### Competitive Context`);
                 for (const c of result.competitive_context.co_occurring.slice(0, 5)) {
-                    lines.push(`- ${c.brand} (${c.pressure_type})`);
+                    lines.push(`- ${c.brand}${c.pressure_type ? ` (${c.pressure_type})` : ''}`);
                 }
             }
 
@@ -297,30 +316,40 @@ async function executeQuery(
         }
 
         case 'company_earnings': {
-            // Per-ticker earnings — route to the snapshot endpoint if a ticker was captured,
-            // otherwise fall through to the guidance-changes endpoint for thematic queries.
-            if (route.params.ticker) {
-                const result = await foddaRequest('GET', `/v1/earnings/company/${encodeURIComponent(route.params.ticker)}`, apiKey, userId);
-                const lines: string[] = [];
-                lines.push(`## Earnings Intelligence: ${route.params.ticker}\n`);
-                if (result?.swot) lines.push(`**SWOT Score:** ${result.swot.total || 'N/A'}`);
-                if (result?.sentiment) lines.push(`**CEO Sentiment:** ${result.sentiment.ceo || 'N/A'} · **Analyst Sentiment:** ${result.sentiment.analyst || 'N/A'}`);
-                if (result?.guidance?.status) lines.push(`**Guidance:** ${result.guidance.status}`);
-                if (result?.period) lines.push(`\n_Period: ${result.period}_`);
-                return { text: lines.join('\n') || JSON.stringify(result, null, 2), data: result };
+            if (!route.params.ticker) return scanEarnings(apiKey, userId, foddaRequest);
+            const result = await foddaRequest('GET', `/v1/earnings/company/${encodeURIComponent(route.params.ticker)}`, apiKey, userId);
+            const d = result?.data || {};
+            const lines: string[] = [`## Earnings Intelligence: ${d.company || route.params.ticker} (${route.params.ticker})\n`];
+            if (d.period) lines.push(`_Period: ${d.period}_\n`);
+            for (const [label, value] of [
+                ['Headline', d.headline],
+                ['Analyst concerns', d.analyst_concerns],
+                ['Analyst sentiment', d.analyst_sentiment],
+                ['Executive sentiment', d.exec_sentiment],
+                ['Outlook and guidance', d.current_future_state],
+                ['Key themes', d.key_themes],
+            ] as Array<[string, unknown]>) {
+                if (typeof value === 'string' && value.trim()) lines.push(`**${label}:** ${value.trim()}`);
             }
-            // No ticker — likely a guidance/compare query, use guidance-changes
-            const result = await foddaRequest('GET', '/v1/earnings/guidance-changes', apiKey, userId);
-            return { text: result?.summary || JSON.stringify(result, null, 2), data: result };
+            const qa: any[] = Array.isArray(d.qa_entries) ? d.qa_entries : [];
+            if (qa.length > 0) {
+                lines.push('\n### Analyst Q&A');
+                for (const q of qa.slice(0, 5)) {
+                    const link = q.source_url ? ` ([transcript](${q.source_url}))` : '';
+                    lines.push(`- **${q.question_theme || 'Question'}** (${q.analyst_firm || q.analyst_name || 'analyst'}): ${String(q.question || '').slice(0, 240)}${q.response_directness ? ` _Response: ${q.response_directness}._` : ''}${link}`);
+                }
+            }
+            return { text: lines.join('\n'), data: result };
         }
 
         case 'earnings': {
-            const body = { query: route.params.query, limit: 10 };
-            const result = await foddaRequest('POST', '/v1/earnings/search', apiKey, userId, body);
-            return {
-                text: result?.summary || JSON.stringify(result, null, 2),
-                data: result,
-            };
+            if (/deflect|dodg|evad|diverg|avoid/i.test(route.params.query)) return scanEarnings(apiKey, userId, foddaRequest);
+            const result = await foddaRequest('POST', '/v1/search/domain', apiKey, userId, {
+                query: route.params.query,
+                limit: 10,
+                include_evidence: true,
+            });
+            return { text: formatTrendResults(route.params.query, result), data: result };
         }
 
         case 'consult': {
@@ -373,16 +402,139 @@ function jsonRpcError(id: string | number | null, code: number, message: string,
 }
 
 // ---------------------------------------------------------------------------
+// Callers without an API key: x402 pay-per-call (A2A x402 extension, standalone flow)
+// ---------------------------------------------------------------------------
+
+const agentStatus = (state: A2ATask['status']['state'], text: string, metadata?: Record<string, any>): A2ATask['status'] => ({
+    state,
+    message: { kind: 'message', role: 'agent', messageId: crypto.randomUUID(), parts: [{ kind: 'text', text }], ...(metadata ? { metadata } : {}) },
+});
+
+const paymentRequiredStatus = (pr: X402PaymentRequired, text: string) =>
+    agentStatus('input-required', text, { 'x402.payment.status': 'payment-required', 'x402.payment.required': pr });
+
+const paymentFailedStatus = (text: string, code: string, receipt: X402Receipt | null) =>
+    agentStatus('failed', text, {
+        'x402.payment.status': 'payment-failed',
+        'x402.payment.error': code,
+        'x402.payment.receipts': [receipt || { success: false, errorReason: text, network: 'eip155:8453', transaction: '' }],
+    });
+
+/** Maps the API's error text to the short codes in the A2A x402 spec. */
+function paymentErrorCode(apiCode: string | null, message: string): string {
+    if (apiCode === 'X402_REPLAY') return 'DUPLICATE_NONCE';
+    if (/insufficient/i.test(message)) return 'INSUFFICIENT_FUNDS';
+    if (/expired|validBefore/i.test(message)) return 'EXPIRED_PAYMENT';
+    if (/amount|value/i.test(message)) return 'INVALID_AMOUNT';
+    if (/signature/i.test(message)) return 'INVALID_SIGNATURE';
+    return 'SETTLEMENT_FAILED';
+}
+
+async function handleUnkeyedMessage(
+    requestId: string | number | null,
+    message: A2AMessage,
+    messageText: string,
+    payments: boolean,
+) {
+    const meta = message.metadata || {};
+    const payment = meta['x402.payment.payload'];
+    // Full UUID: with no key, knowing the id is the only thing protecting a paid result.
+    let task: A2ATask = { kind: 'task', id: `task-${crypto.randomUUID()}`, contextId: `ctx-${crypto.randomUUID()}`, status: { state: 'submitted' } };
+    const reply = () => jsonRpcSuccess(requestId, task);
+
+    if (!payments) {
+        task.status = agentStatus('auth-required', 'Fodda needs an API key for this request: send Authorization: Bearer <key>. Get one at https://app.fodda.ai');
+        return reply();
+    }
+
+    let queryText = messageText;
+    if (message.taskId) {
+        const record = await getA2ATask(message.taskId);
+        if (!record || !record.pendingQuery) return jsonRpcError(requestId, -32602, `No payable task found: ${message.taskId}`);
+        if (record.task.status.state !== 'input-required') return jsonRpcError(requestId, -32602, `Task ${message.taskId} is already ${record.task.status.state}`);
+        task = record.task;
+        queryText = record.pendingQuery;
+        if (meta['x402.payment.status'] === 'payment-rejected') {
+            task.status = agentStatus('failed', 'Payment declined by caller.', { 'x402.payment.status': 'payment-rejected' });
+            await saveA2ATask(task);
+            return reply();
+        }
+    }
+
+    const quoted = task.status.message?.metadata?.['x402.payment.required'] as X402PaymentRequired | undefined;
+    if (payment) {
+        // Claim the task first, so a resubmitted payment can't overwrite a paid result.
+        task.status = agentStatus('working', 'Payment received; running the lookup.', { 'x402.payment.status': 'payment-submitted' });
+        await saveA2ATask(task, undefined, queryText);
+    }
+
+    const session = createX402Session(payment, 'a2a');
+    try {
+        const route = classifyIntent(queryText);
+        if (route.tool === 'deep_research') throw new X402NotSellableError();
+        const result = await executeQuery(route, '', '', session.request);
+        const receipt = session.receipt();
+        task.status = agentStatus('completed', 'Done.', receipt
+            ? { 'x402.payment.status': 'payment-completed', 'x402.payment.receipts': [receipt] }
+            : undefined);
+        task.artifacts = [
+            { artifactId: crypto.randomUUID(), name: 'research_result', description: `Fodda intelligence for: ${queryText.substring(0, 100)}`, parts: [{ kind: 'text', text: result.text }] },
+            ...(result.data ? [{ artifactId: crypto.randomUUID(), name: 'raw_data', parts: [{ kind: 'data' as const, data: result.data, mimeType: 'application/json' }] }] : []),
+        ];
+    } catch (err: any) {
+        const receipt = session.receipt();
+        if (err instanceof X402NotSellableError) {
+            task.status = agentStatus('auth-required', err.message);
+        } else if (err instanceof X402PaymentRequiredError && !payment) {
+            const usd = Number(err.paymentRequired.accepts[0]?.amount || 0) / 1e6;
+            task.status = paymentRequiredStatus(err.paymentRequired, `Payment required: ${usd.toFixed(2)} USDC on Base for one lookup.`);
+        } else if (err instanceof X402PaymentRequiredError) {
+            task.status = paymentFailedStatus(err.message, paymentErrorCode(err.code, err.message), null);
+        } else if (err.response?.status === 503 && !receipt && payment && quoted) {
+            // Settlement service unavailable: nothing was charged, so leave the task payable.
+            task.status = paymentRequiredStatus(quoted, 'Payment service is temporarily unavailable. Nothing was charged; please try again shortly.');
+        } else if (payment) {
+            console.error(`[a2a] x402 task ${task.id} failed (settled=${Boolean(receipt)}): ${err.message}`);
+            task.status = paymentFailedStatus(
+                receipt ? `Payment settled but the lookup failed: ${err.message}. Contact support@fodda.ai with this transaction.` : err.message,
+                'SETTLEMENT_FAILED', receipt);
+        } else {
+            console.error(`[a2a] Unkeyed query failed: ${err.message}`);
+            task.status = agentStatus('failed', `Fodda query failed: ${err.message}`);
+        }
+    }
+    await saveA2ATask(task, undefined, queryText);
+    return reply();
+}
+
+// ---------------------------------------------------------------------------
 // Route registration
 // ---------------------------------------------------------------------------
 
+/** The card for the pay-per-call host: only what a wallet can buy there. */
+export function buildX402AgentCard() {
+    return {
+        ...AGENT_CARD,
+        name: 'Fodda Pay-Per-Call Agent',
+        description: "Single lookups from Fodda's expert-curated consumer, retail and brand intelligence, paid per call with x402 (USDC on Base). No account needed. Brand reports and deep research need a Fodda account: https://www.fodda.ai/pricing",
+        url: `https://${x402Host()}/a2a`,
+        capabilities: {
+            ...AGENT_CARD.capabilities,
+            extensions: X402_A2A_EXTENSIONS.map(uri => ({ uri, description: 'Lookups are paid per call with x402 (USDC on Base).', required: false })),
+        },
+        payments: { acceptedMethods: ['x402'], network: 'eip155:8453' },
+        skills: AGENT_CARD.skills.filter(s => s.id === 'trend-search' || s.id === 'earnings-intelligence'),
+    };
+}
+
 export function registerA2ARoute(
-    app: Express,
+    app: IRouter,
     foddaRequest: FoddaRequestFn,
     waverunnerRequest: WaverunnerRequestFn,
+    { payments = false }: { payments?: boolean } = {},
 ): void {
     // ── A2A Agent Card discovery (skills catalog) ──
-    const serveAgentCard = (_req: Request, res: Response) => res.json(AGENT_CARD);
+    const serveAgentCard = (_req: Request, res: Response) => res.json(payments ? buildX402AgentCard() : AGENT_CARD);
     app.get('/.well-known/agent-card.json', serveAgentCard); // A2A current standard
     app.get('/.well-known/agent.json', serveAgentCard);      // legacy alias
 
@@ -492,23 +644,14 @@ export function registerA2ARoute(
 
         const queryText = textPart.text;
 
-        // For unauthenticated requests (health probes), return a minimal valid response
+        // ── No API key: pay per call with x402, or say plainly that a key is needed ──
         if (!apiKey) {
-            const taskId = `task-${crypto.randomUUID()}`;
-            const contextId = `ctx-${crypto.randomUUID()}`;
-
-            return res.json(jsonRpcSuccess(requestId, {
-                id: taskId,
-                contextId,
-                status: { state: 'completed' },
-                artifacts: [{
-                    name: 'health_check',
-                    parts: [{
-                        kind: 'text',
-                        text: 'Fodda A2A endpoint is operational. Provide an API key via Authorization: Bearer <key> for full access to trend intelligence. Get a key at https://app.fodda.ai',
-                    }],
-                }],
-            } as A2ATask));
+            const limit = rateLimitHit(`x402:${callerIp(req)}`, UNKEYED_RATE_LIMIT_PER_MINUTE);
+            if (limit.limited) {
+                res.setHeader('Retry-After', String(limit.retryAfterSec));
+                return res.status(429).json(jsonRpcError(requestId, -32005, 'Too many requests. Please slow down.'));
+            }
+            return res.json(await handleUnkeyedMessage(requestId, message, queryText, payments));
         }
 
         // ── Route and execute ──
