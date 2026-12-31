@@ -47,7 +47,7 @@ import { chargeQuery, boundedChargeQuery, reserveAskUnits, releaseAskUnits, getQ
 import { runWithAskId, isCurrentAskSettled } from './foddaClient.js';
 import { callOutputSkills, buildSkillInput, discoverSkillTools, executeSkillTool, mapSkillError } from './skillClient.js';
 import type { SkillConfig, SkillResult, DiscoveredSkill } from './skillClient.js';
-import { createSessionTracker, postToSlack } from './sessionTracker.js';
+import { createSessionTracker, postToSlack, emitAgentFriction } from './sessionTracker.js';
 import { checkFounderCaller, redactSecrets } from './founderAuth.js';
 import { buildResearcherInstruction } from './agents/fodda-researcher/index.js';
 import type { GraphContext } from './agents/fodda-researcher/index.js';
@@ -8492,6 +8492,29 @@ export async function createServer(
 
                 if (!isFeedbackTest) {
                     postToSlack(slackLines.join('\n')).catch(() => {});
+
+                    const catLower = catLabel.toLowerCase();
+                    const isMissingFilter = /missing\s+filter|filter\s+(?:not\s+supported|missing)|unknown\s+param/i.test(feedback);
+                    const isDevFrictionCategory =
+                        catLower === 'bug' ||
+                        catLower === 'feature_request' ||
+                        isMissingFilter ||
+                        /tool\s+request|schema\s+error|parameter\s+error/i.test(feedback);
+                    if (isDevFrictionCategory) {
+                        const frictionType = isMissingFilter ? 'missing_filter' : 'agent_feature_request';
+                        const slug = catLower.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'feedback';
+                        const samplePayload = sessionTracker.isZeroQueryRetention()
+                            ? `category=${catLabel} [zero-retention contract]`
+                            : `category=${catLabel} feedback=${feedback}`;
+                        emitAgentFriction({
+                            signature: `mcp:send_feedback:${frictionType}:${slug}`,
+                            source: 'mcp',
+                            suspected_repo: 'piers-fawkes/fodda-mcp',
+                            tool_or_route: 'send_feedback',
+                            friction_type: frictionType,
+                            sample: samplePayload,
+                        }).catch(() => {});
+                    }
                 }
 
                 // ── Resend email ──

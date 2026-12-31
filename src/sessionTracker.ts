@@ -55,6 +55,112 @@ export interface TriageBypassRecord {
     sessionSource?: string;
 }
 
+export type AgentFrictionSource =
+    | 'mcp'
+    | 'api'
+    | 'sales-agent'
+    | 'psfk-agent'
+    | 'newsletter-agent'
+    | 'other';
+
+export type AgentFrictionRepo =
+    | 'piers-fawkes/Fodda'
+    | 'piers-fawkes/fodda-mcp'
+    | 'piers-fawkes/Fodda-website'
+    | 'fodda-ai/agent-skills'
+    | 'fodda-ai/fodda-finance';
+
+export type AgentFrictionType =
+    | 'missing_filter'
+    | 'schema_error'
+    | 'empty_indexed_miss'
+    | 'upstream_5xx'
+    | 'repeated_retry'
+    | 'agent_feature_request';
+
+export interface AgentFrictionEvent {
+    signature: string;
+    source?: AgentFrictionSource;
+    suspected_repo?: AgentFrictionRepo;
+    tool_or_route: string;
+    friction_type: AgentFrictionType;
+    sample?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Agent friction telemetry — fire-and-forget to Fodda API
+// ---------------------------------------------------------------------------
+
+/**
+ * Sanitize a friction sample string before transmission: strip emails,
+ * bearer tokens, API keys, and truncate to 300 chars.
+ */
+export function sanitizeFrictionSample(raw: string | undefined): string {
+    if (!raw) return '';
+    return String(raw)
+        .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+        .replace(/\b(?:sk|fodda|pk)_(?:live|test|mcp|int)?_[A-Za-z0-9_-]{8,}/gi, '[REDACTED_KEY]')
+        .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 300);
+}
+
+function slugifyFrictionPart(raw: string): string {
+    return (raw || 'unknown')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 48) || 'unknown';
+}
+
+/**
+ * Fire-and-forget structured friction event emitter.
+ * Posts to Fodda API `POST /v1/internal/agent-friction` with a 3s timeout.
+ * Never throws and never delays MCP tool responses.
+ */
+export async function emitAgentFriction(
+    event: AgentFrictionEvent,
+    options?: {
+        fetchImpl?: typeof fetch;
+        apiUrl?: string;
+        internalKey?: string;
+        bypassTestGuard?: boolean;
+    }
+): Promise<boolean> {
+    if (process.env.NODE_ENV === 'test' && !options?.bypassTestGuard) return false;
+    const internalKey = (options?.internalKey ?? process.env.FODDA_INTERNAL_API_KEY ?? '').trim();
+    if (!internalKey) return false;
+
+    const baseUrl = (options?.apiUrl ?? process.env.FODDA_API_URL ?? 'https://api.fodda.ai').replace(/\/+$/, '');
+    const fetchFn = options?.fetchImpl ?? fetch;
+
+    const payload = {
+        signature: event.signature.slice(0, 160),
+        source: event.source ?? 'mcp',
+        suspected_repo: event.suspected_repo ?? 'piers-fawkes/fodda-mcp',
+        tool_or_route: event.tool_or_route.slice(0, 120),
+        friction_type: event.friction_type,
+        sample: sanitizeFrictionSample(event.sample),
+    };
+
+    try {
+        const resp = await fetchFn(`${baseUrl}/v1/internal/agent-friction`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Internal-Key': internalKey,
+            },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(3000),
+        });
+        return resp.ok;
+    } catch {
+        // Fire-and-forget — swallow timeouts and network errors cleanly
+        return false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Slack posting — fire-and-forget frustration alerts
 // ---------------------------------------------------------------------------
@@ -154,6 +260,8 @@ export function createSessionTracker(options?: { zeroQueryRetention?: boolean })
     const sessionSearches: SessionSearch[] = [];
     let frustrationSlackSent = false; // Only post once per session
     const gapAlertsSent = new Set<string>(); // dedupe: one alert per query topic per session
+    const validationErrorsByTool = new Map<string, number>();
+    const gapCountByTool = new Map<string, number>();
 
     function setZeroQueryRetention(value: boolean): void {
         zeroQueryRetention = value;
@@ -306,6 +414,19 @@ export function createSessionTracker(options?: { zeroQueryRetention?: boolean })
 
         // Fire-and-forget — never await in the hot path
         postToSlack(text).catch(() => {});
+
+        // Additionally emit structured friction event for #fodda-dev daily digest
+        const sampleText = zeroQueryRetention
+            ? `pattern=${details.pattern} graphs=${details.graphsTried.join(',')} queries=[zero-retention contract]`
+            : `pattern=${details.pattern} graphs=${details.graphsTried.join(',')} queries=${details.recentQueries.slice(-3).join(' | ')}`;
+        emitAgentFriction({
+            signature: `mcp:session:repeated_retry:${slugifyFrictionPart(details.pattern)}`,
+            source: 'mcp',
+            suspected_repo: 'piers-fawkes/fodda-mcp',
+            tool_or_route: details.graphsTried[0] || 'search_graph',
+            friction_type: 'repeated_retry',
+            sample: sampleText,
+        }).catch(() => {});
     }
 
     /**
@@ -330,7 +451,43 @@ export function createSessionTracker(options?: { zeroQueryRetention?: boolean })
         const text = buildGapAlertText(userIdentifier, toolName, query, coverage, zeroQueryRetention);
         // Fire-and-forget — never await in the hot path
         postToSlack(text, GAP_ALERT_CHANNEL).catch(() => {});
+
+        // Emit structured friction event when repeated empty/thin misses occur in a session
+        const nextGapCount = (gapCountByTool.get(toolName) || 0) + 1;
+        gapCountByTool.set(toolName, nextGapCount);
+        if (coverage.status === 'empty' || nextGapCount >= 2) {
+            const querySample = zeroQueryRetention ? '[zero-retention contract]' : query;
+            emitAgentFriction({
+                signature: `mcp:${slugifyFrictionPart(toolName)}:empty_indexed_miss:${slugifyFrictionPart(coverage.status)}`,
+                source: 'mcp',
+                suspected_repo: 'piers-fawkes/Fodda',
+                tool_or_route: toolName,
+                friction_type: 'empty_indexed_miss',
+                sample: `status=${coverage.status} query="${querySample}"`,
+            }).catch(() => {});
+        }
         return true;
+    }
+
+    /**
+     * Record a Zod or parameter validation error for a tool within this session.
+     * Emits a `schema_error` friction event once the same tool hits >= 2 validation
+     * failures in the session.
+     */
+    function recordValidationError(toolName: string, reason: string, sample?: string): number {
+        const nextCount = (validationErrorsByTool.get(toolName) || 0) + 1;
+        validationErrorsByTool.set(toolName, nextCount);
+        if (nextCount >= 2) {
+            emitAgentFriction({
+                signature: `mcp:${slugifyFrictionPart(toolName)}:schema_error:${slugifyFrictionPart(reason)}`,
+                source: 'mcp',
+                suspected_repo: 'piers-fawkes/fodda-mcp',
+                tool_or_route: toolName,
+                friction_type: 'schema_error',
+                sample: zeroQueryRetention ? `${reason} [zero-retention contract]` : (sample || reason),
+            }).catch(() => {});
+        }
+        return nextCount;
     }
 
     // ── Next Moves state & telemetry ──
@@ -672,6 +829,7 @@ export function createSessionTracker(options?: { zeroQueryRetention?: boolean })
         getFrustrationDetails,
         postFrustrationToSlack,
         postGapToSlack,
+        recordValidationError,
         recordNextMoves,
         getLastNextMoves,
         evaluateNextMoveMatch,

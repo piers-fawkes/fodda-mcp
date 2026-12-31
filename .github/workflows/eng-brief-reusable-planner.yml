@@ -6,6 +6,10 @@ on:
       payload_json:
         required: true
         type: string
+      model:
+        required: false
+        type: string
+        default: 'gemini-4-hydrogen'
     secrets:
       GEMINI_API_KEY:
         required: true
@@ -72,10 +76,11 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
+          GEMINI_MODEL: ${{ inputs.model }}
         run: |
           set -o pipefail
           npx --yes @google/gemini-cli \
-            --model gemini-2.5-pro \
+            --model "$GEMINI_MODEL" \
             --prompt "$(cat /tmp/plan_prompt.txt)" \
             --output-format text \
             > /tmp/plan_output.txt

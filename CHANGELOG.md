@@ -5,6 +5,29 @@ All notable changes to the Fodda MCP server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.182] - 2026-12-31
+
+### Added / Changed
+- **Agent-Initiated Friction Loop (`src/sessionTracker.ts`, `src/toolHandlers.ts`, `src/test_agent_friction.ts`):**
+  - Added fire-and-forget `emitAgentFriction()` (3s timeout, never throws, `X-Internal-Key` via `FODDA_INTERNAL_API_KEY` → `POST /v1/internal/agent-friction`) and `sanitizeFrictionSample()` (strips emails, bearer tokens, API keys, truncates to 300 chars).
+  - Wired friction emission on repeated session validation errors (`recordValidationError` → `schema_error`), repeated/empty coverage gaps in `postGapToSlack()` (`empty_indexed_miss`, keeping `#fodda-research` intact), frustration threshold triggers in `postFrustrationToSlack()` (`repeated_retry`, keeping `#fodda-sales` intact), and `send_feedback` bug/feature/missing-filter submissions (`agent_feature_request` / `missing_filter`).
+  - Confirmed `FODDA_INTERNAL_API_KEY` is already mounted in `deploy_cloud_run.sh`.
+- **Reusable CI Workflows Model Upgrade (`.github/workflows/eng-brief-reusable-{builder,planner,reader}.yml`):**
+  - Added optional `model` input (default: `gemini-4-hydrogen`) and replaced all hardcoded `gemini-2.5-pro` CLI invocations across builder, planner, and reader workflows.
+  - Upgraded the builder Phase 3 QA Critic REST call from `gemini-2.5-flash` to `gemini-4-hydrogen` with `thinkingConfig: { thinkingLevel: "LOW" }`.
+  - Verification: `npm run build` succeeded; `npx tsx src/test_agent_friction.ts` passed (5/5 assertions); `grep -n "gemini-2.5-" .github/workflows/eng-brief-reusable-*.yml` returned 0 matches.
+
+## [1.46.181] - 2026-12-30
+
+### Changed
+- **Paid MCP & A2A Host Rollout (`deploy_cloud_run.sh`, Cloud Run `fodda-mcp`):**
+  - Mapped `x402.fodda.ai` to Cloud Run service `fodda-mcp` (`us-east4`, project `fodda-mcp`) without touching `pay.fodda.ai`.
+  - Set `X402_HOST=x402.fodda.ai` in `deploy_cloud_run.sh` and deployed revision `fodda-mcp-00819-4b7` with `X402_HOST=x402.fodda.ai`.
+  - **Verification:**
+    - `mcp.fodda.ai` confirmed free of payments: `GET /.well-known/agent.json` returns no `payments` or `x402` extensions; unkeyed `POST /a2a` returns `auth-required` (no x402 challenge).
+    - `npx tsx src/test_x402_relay.ts` passed (14/14).
+    - Live keyed `POST https://mcp.fodda.ai/a2a` verified with `FODDA_INTERNAL_API_KEY`: trend search (`refillable beauty packaging`) and NKE earnings query completed; `consult` (`Ask Ben Dietz...`) and `brand_tracker` (`What is Nike doing?`) timed out at >45s.
+
 ## [1.46.180] - 2026-12-21
 
 ### Fixed

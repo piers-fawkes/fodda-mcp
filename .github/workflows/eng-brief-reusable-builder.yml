@@ -6,6 +6,10 @@ on:
       payload_json:
         required: true
         type: string
+      model:
+        required: false
+        type: string
+        default: 'gemini-4-hydrogen'
     secrets:
       GEMINI_API_KEY:
         required: true
@@ -113,10 +117,11 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
+          GEMINI_MODEL: ${{ inputs.model }}
         run: |
           set -o pipefail
           npx --yes @google/gemini-cli \
-            --model gemini-2.5-pro \
+            --model "$GEMINI_MODEL" \
             --approval-mode yolo \
             --prompt "$(cat /tmp/build_prompt.txt)" \
             --output-format text \
@@ -239,13 +244,17 @@ jobs:
             (async () => {
               try {
                 const resp = await fetch(
-                  `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
+                  `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${process.env.GEMINI_API_KEY}`,
                   {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
                       contents: [{ role: "user", parts: [{ text: prompt }] }],
-                      generationConfig: { responseMimeType: "application/json", temperature: 0.1 },
+                      generationConfig: {
+                        responseMimeType: "application/json",
+                        temperature: 0.1,
+                        thinkingConfig: { thinkingLevel: "LOW" },
+                      },
                     }),
                   }
                 );
